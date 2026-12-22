@@ -1,0 +1,24 @@
+[package]
+name = "bt-terminal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Headless VT terminal emulation (alacritty_terminal), asciicast v1/v2 session recorder & player, trigger/semantic hooks, and GPUI GPU TerminalView."
+
+[dependencies]
+bt-core.workspace = true
+tokio.workspace = true
+alacritty_terminal.workspace = true
+gpui-kit.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+parking_lot.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+base64.workspace = true
+md-5.workspace = true
+flate2 = "1"

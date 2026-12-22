@@ -1,0 +1,100 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/bt-core",
+    "crates/bt-proxy",
+    "crates/bt-terminal",
+    "crates/bt-app",
+]
+default-members = ["crates/bt-app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/HebeDich/bt-native"
+keywords = ["ssh", "sftp", "terminal", "gpui", "aapanel"]
+categories = ["command-line-utilities", "network-programming"]
+
+[workspace.dependencies]
+bt-core = { path = "crates/bt-core" }
+bt-proxy = { path = "crates/bt-proxy" }
+bt-terminal = { path = "crates/bt-terminal" }
+
+# Async & Networking
+tokio = { version = "1", features = ["full"] }
+futures-util = "0.3"
+async-trait = "0.1"
+axum = { version = "0.8", features = ["ws"] }
+reqwest = { version = "0.12", default-features = false, features = [
+    "rustls-tls",
+    "socks",
+    "stream",
+    "cookies",
+    "json",
+] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+url = "2"
+http = "1"
+bytes = "1"
+
+# SSH & SFTP
+russh = "0.50"
+russh-sftp = "2.1"
+
+# Terminal Emulation
+alacritty_terminal = "0.25"
+
+# Storage & Crypto
+rusqlite = { version = "0.33", features = ["bundled"] }
+aes = "0.8"
+cbc = { version = "0.1", features = ["block-padding"] }
+ecb = "0.1"
+cipher = { version = "0.4", features = ["block-padding", "std"] }
+md-5 = "0.10"
+base64 = "0.22"
+hex = "0.4"
+sha2 = "0.10"
+
+# Data & Utilities
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+dashmap = "6"
+parking_lot = "0.12"
+directories = "6"
+open = "5"
+
+# GPUI + GPUI Kit + WebView
+gpui-kit = { version = "1.1.0", default-features = false, features = [
+    "gpui-pre",
+    "component",
+    "assets",
+    "x11",
+    "syntect",
+] }
+gpui-webview = { version = "1.1.0", default-features = false, features = ["gpui-pre"] }
+wry = "0.57.3"
+
+[profile.dev]
+debug = "limited"
+
+[profile.dev.package]
+gpui = { opt-level = 3 }
+gpui_platform = { opt-level = 3 }
+gpui-base = { opt-level = 2 }
+gpui-component = { opt-level = 2 }
+taffy = { opt-level = 3 }
+resvg = { opt-level = 3 }
+alacritty_terminal = { opt-level = 2 }
+bt-app = { opt-level = 1 }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

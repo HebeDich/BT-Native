@@ -1,0 +1,36 @@
+[package]
+name = "bt-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Core domain layer for BT-Native: SQLite storage, AES crypto, Panel API, SSH/SFTP, SOCKS5 proxy pool, and extension traits."
+
+[dependencies]
+tokio.workspace = true
+futures-util.workspace = true
+async-trait.workspace = true
+reqwest.workspace = true
+url.workspace = true
+russh.workspace = true
+russh-sftp.workspace = true
+rusqlite.workspace = true
+aes.workspace = true
+cbc.workspace = true
+ecb.workspace = true
+cipher.workspace = true
+md-5.workspace = true
+base64.workspace = true
+hex.workspace = true
+sha2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+dashmap.workspace = true
+parking_lot.workspace = true
+directories.workspace = true

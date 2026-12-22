@@ -1,0 +1,23 @@
+* text=auto
+
+# Source & config files
+*.rs text eol=lf
+*.toml text eol=lf
+*.lock text eol=lf
+*.md text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.json text eol=lf
+
+# Windows scripts
+*.ps1 text eol=crlf
+*.cmd text eol=crlf
+*.bat text eol=crlf
+
+# Binary assets
+*.cso binary
+*.ico binary
+*.png binary
+*.jpg binary
+*.zip binary
+*.exe binary

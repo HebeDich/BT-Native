@@ -1,0 +1,26 @@
+[package]
+name = "bt-proxy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Per-panel local HTTP/HTTPS & WebSocket transparent reverse proxy gateway solving self-signed TLS, proxy routing, Basic Auth, Cookie isolation, and download tracking."
+
+[dependencies]
+bt-core.workspace = true
+tokio.workspace = true
+futures-util.workspace = true
+axum.workspace = true
+reqwest.workspace = true
+tokio-tungstenite.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+base64.workspace = true
+http.workspace = true
+url.workspace = true
+bytes.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+dashmap.workspace = true
+chrono.workspace = true

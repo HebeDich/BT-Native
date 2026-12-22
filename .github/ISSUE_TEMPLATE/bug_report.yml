@@ -1,0 +1,46 @@
+name: Bug Report
+description: Report a bug or unexpected behavior in BT-Native
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Please remove any real server IPs, API tokens, passwords, or private keys before submitting.
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: A clear and concise description of the bug.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open ...
+        2. Click ...
+        3. See error ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, architecture, BT-Native version, and build toolchain (if built from source).
+      placeholder: |
+        - OS: Windows 11 x64
+        - Version: v0.1.0
+        - WebView2 / Build mode: default (webview) / --no-default-features
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs (sanitized)
+      render: text
