@@ -13,16 +13,17 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     clipboard::Clipboard,
     h_flex,
-    input::Input,
+    input::{Input, Textarea},
     theme::Theme,
     v_flex,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
     Context, Hsla, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px, relative,
+    StatefulInteractiveElement, Styled, Window, div, hsla, px, relative,
 };
 
+use crate::state::{ActivitySection, PanelModalMode};
 use crate::workspace::MainWorkspace;
 
 struct PanelCardMeta {
@@ -42,21 +43,10 @@ impl MainWorkspace {
         let all_panels_len = self.panels.len();
         let default_group_count = self.panels.iter().filter(|p| p.group_id == 0).count();
         let groups = self.panel_groups.clone();
-        let proxies = self.proxies.clone();
-        let ssh_hosts = self.ssh_hosts.clone();
         let selected_group = self.selected_panel_group;
         let hide_ip = self.hide_ip;
-        let show_add = self.show_add_panel_form;
         let show_groups = self.show_panel_group_mgr;
-        let show_install = self.show_panel_install_form;
-        let editing = self.editing_panel_id > 0;
-        let auth_mode = self.panel_form_auth_type;
-        let form_gid = self.panel_form_group_id;
-        let form_pid = self.panel_form_proxy_id;
         let auto_poll = self.settings.auto_poll_panels;
-        let install_ssh_id = self.install_selected_ssh_id;
-        let install_scripts = self.install_scripts.clone();
-        let install_idx = self.install_selected_script_idx;
 
         // Compute status summary across currently visible panels
         let mut online_cnt = 0usize;
@@ -105,16 +95,9 @@ impl MainWorkspace {
                                     .primary()
                                     .small()
                                     .icon(IconName::Plus)
-                                    .label(if show_add && !editing { "收起表单" } else { "添加面板" })
+                                    .label("添加面板")
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        if this.show_add_panel_form && this.editing_panel_id == 0 {
-                                            this.show_add_panel_form = false;
-                                        } else {
-                                            this.reset_panel_form(window, cx);
-                                            this.show_add_panel_form = true;
-                                            this.show_panel_install_form = false;
-                                        }
-                                        cx.notify();
+                                        this.open_add_panel_modal(window, cx);
                                     })),
                             )
                             .child(
@@ -124,12 +107,7 @@ impl MainWorkspace {
                                     .icon(IconName::Terminal)
                                     .label(self.tr("一键装面板"))
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.show_panel_install_form = !this.show_panel_install_form;
-                                        if this.show_panel_install_form {
-                                            this.show_add_panel_form = false;
-                                            this.load_install_scripts_if_empty(cx);
-                                        }
-                                        cx.notify();
+                                        this.open_install_panel_modal(cx);
                                     })),
                             )
                             .child(
@@ -324,30 +302,6 @@ impl MainWorkspace {
             .when(show_groups, |this| {
                 this.child(self.render_panel_group_drawer(&groups, &theme, cx))
             })
-            // One-click Install BT-Panel & Auto-Bind drawer
-            .when(show_install, |this| {
-                this.child(self.render_panel_install_drawer(
-                    &ssh_hosts,
-                    install_ssh_id,
-                    &install_scripts,
-                    install_idx,
-                    &theme,
-                    cx,
-                ))
-            })
-            // Add / Edit Panel Drawer Form
-            .when(show_add, |this| {
-                this.child(self.render_panel_form_drawer(
-                    editing,
-                    auth_mode,
-                    form_gid,
-                    form_pid,
-                    &groups,
-                    &proxies,
-                    &theme,
-                    cx,
-                ))
-            })
             // Responsive Equal-Width & Equal-Height Panel Cards Grid
             .child(
                 div()
@@ -449,7 +403,531 @@ impl MainWorkspace {
             .into_any_element()
     }
 
-    fn render_panel_install_drawer(
+    /// Full-window modal dialog for adding or editing a panel, modeled on
+    /// `aaPanel/bt-client`'s `AddPanel/index.vue` + `AddPanel/bindPanel.vue`.
+    pub fn render_panel_modal(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+        let theme = cx.theme().clone();
+        let editing = self.editing_panel_id > 0;
+        let modal_mode = if editing {
+            PanelModalMode::Bind
+        } else {
+            self.panel_modal_mode
+        };
+        let auth_mode = self.panel_form_auth_type;
+        let form_gid = self.panel_form_group_id;
+        let form_pid = self.panel_form_proxy_id;
+        let show_add_group = self.show_panel_form_add_group;
+        let groups = self.panel_groups.clone();
+        let proxies = self.proxies.clone();
+        let ssh_hosts = self.ssh_hosts.clone();
+        let install_ssh_id = self.install_selected_ssh_id;
+        let install_scripts = self.install_scripts.clone();
+        let install_idx = self.install_selected_script_idx;
+        let err_msg = self.panel_form_error.clone();
+
+        let title_text = if editing {
+            let cur_title = self.pf_title.read(cx).value().trim().to_string();
+            if cur_title.is_empty() {
+                "编辑面板".to_string()
+            } else {
+                format!("编辑 {cur_title}")
+            }
+        } else {
+            "添加面板".to_string()
+        };
+
+        // Live preview for APP plugin binding token
+        let app_token_preview: Option<(bool, String)> = if auth_mode == PanelAuthType::AppToken {
+            let raw = self.pf_token.read(cx).value().trim().to_string();
+            if raw.is_empty() {
+                None
+            } else {
+                match bt_core::crypto::parse_app_token(&raw) {
+                    Ok(p) => Some((true, format!("已识别面板地址：{}", p.url))),
+                    Err(_) => Some((false, "密钥格式无效，请完整复制【堡塔APP】插件绑定密钥".into())),
+                }
+            }
+        } else {
+            None
+        };
+        let existing_url_hint = if editing && auth_mode == PanelAuthType::AppToken {
+            let u = self.pf_url.read(cx).value().trim().to_string();
+            if u.is_empty() { None } else { Some(u) }
+        } else {
+            None
+        };
+
+        let form_row = |label: &'static str, content: gpui_kit::AnyElement| {
+            h_flex()
+                .w_full()
+                .items_start()
+                .gap_3()
+                .child(
+                    div()
+                        .w(px(68.0))
+                        .pt(px(6.0))
+                        .flex_shrink_0()
+                        .text_xs()
+                        .font_medium()
+                        .text_color(theme.muted_foreground)
+                        .child(label),
+                )
+                .child(div().flex_1().min_w(px(0.0)).child(content))
+        };
+
+        let body_content = match modal_mode {
+            PanelModalMode::Bind => {
+                v_flex()
+                    .w_full()
+                    .gap_3()
+                    // Name
+                    .child(form_row(
+                        "名称",
+                        Input::new(&self.pf_title).into_any_element(),
+                    ))
+                    // Auth type segmented selector (APP plugin default & recommended, then API, Account, None)
+                    .child(form_row(
+                        "验证类型",
+                        h_flex()
+                            .w_full()
+                            .gap_1p5()
+                            .flex_wrap()
+                            .child(self.auth_mode_btn(
+                                "pm-app",
+                                "APP插件 [推荐]",
+                                PanelAuthType::AppToken,
+                                auth_mode,
+                                cx,
+                            ))
+                            .child(self.auth_mode_btn(
+                                "pm-api",
+                                "API",
+                                PanelAuthType::Api,
+                                auth_mode,
+                                cx,
+                            ))
+                            .child(self.auth_mode_btn(
+                                "pm-acc",
+                                "账号/Basic",
+                                PanelAuthType::Account,
+                                auth_mode,
+                                cx,
+                            ))
+                            .child(self.auth_mode_btn(
+                                "pm-none",
+                                "免密直开",
+                                PanelAuthType::None,
+                                auth_mode,
+                                cx,
+                            ))
+                            .into_any_element(),
+                    ))
+                    // Mode-specific fields ONLY
+                    .when(auth_mode == PanelAuthType::AppToken, |el| {
+                        el.child(form_row(
+                            "APP 密钥",
+                            v_flex()
+                                .w_full()
+                                .gap_1()
+                                .child(Textarea::new(&self.pf_token).h(px(84.0)))
+                                .when_some(app_token_preview.clone(), |col, (ok, msg)| {
+                                    col.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(if ok {
+                                                theme.success
+                                            } else {
+                                                theme.danger
+                                            })
+                                            .child(msg),
+                                    )
+                                })
+                                .when(app_token_preview.is_none(), |col| {
+                                    col.when_some(existing_url_hint.clone(), |c2, u| {
+                                        c2.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(format!("当前面板地址：{u}")),
+                                        )
+                                    })
+                                })
+                                .into_any_element(),
+                        ))
+                    })
+                    .when(auth_mode == PanelAuthType::Api, |el| {
+                        el.child(form_row(
+                            "面板 URL",
+                            v_flex()
+                                .w_full()
+                                .gap_1()
+                                .child(Input::new(&self.pf_url))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.danger)
+                                        .child("* 请务必确保已正确配置面板【IP白名单】，否则无法直接接管"),
+                                )
+                                .into_any_element(),
+                        ))
+                        .child(form_row(
+                            "接口密钥",
+                            Textarea::new(&self.pf_token).h(px(74.0)).into_any_element(),
+                        ))
+                    })
+                    .when(auth_mode == PanelAuthType::Account, |el| {
+                        el.child(form_row(
+                            "面板 URL",
+                            Input::new(&self.pf_url).into_any_element(),
+                        ))
+                        .child(form_row(
+                            "用户名",
+                            Input::new(&self.pf_user).into_any_element(),
+                        ))
+                        .child(form_row(
+                            "密码",
+                            Input::new(&self.pf_pass).mask_toggle().into_any_element(),
+                        ))
+                    })
+                    .when(auth_mode == PanelAuthType::None, |el| {
+                        el.child(form_row(
+                            "面板 URL",
+                            Input::new(&self.pf_url).into_any_element(),
+                        ))
+                    })
+                    // Group selector + inline quick-add
+                    .child(form_row(
+                        "分组",
+                        v_flex()
+                            .w_full()
+                            .gap_1p5()
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .gap_1p5()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .child(self.form_group_btn("pfg-0", "默认", 0, form_gid, cx))
+                                    .children(groups.iter().map(|g| {
+                                        self.form_group_btn(
+                                            &format!("pfg-{}", g.group_id),
+                                            &g.group_name,
+                                            g.group_id,
+                                            form_gid,
+                                            cx,
+                                        )
+                                    }))
+                                    .child(
+                                        Button::new("pf-toggle-add-group")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::Plus)
+                                            .label("添加分组")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.show_panel_form_add_group =
+                                                    !this.show_panel_form_add_group;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                            .when(show_add_group, |col| {
+                                col.child(
+                                    h_flex()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .child(Input::new(&self.new_panel_group_input)),
+                                        )
+                                        .child(
+                                            Button::new("pf-confirm-add-group")
+                                                .primary()
+                                                .xsmall()
+                                                .label("创建")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.create_panel_group_action(window, cx);
+                                                })),
+                                        ),
+                                )
+                            })
+                            .into_any_element(),
+                    ))
+                    // Proxy selector + quick jump
+                    .child(form_row(
+                        "代理",
+                        h_flex()
+                            .w_full()
+                            .gap_1p5()
+                            .flex_wrap()
+                            .items_center()
+                            .child(self.form_proxy_btn("pfp-0", "直连", 0, form_pid, cx))
+                            .children(proxies.iter().map(|pr| {
+                                self.form_proxy_btn(
+                                    &format!("pfp-{}", pr.proxy_id),
+                                    &format!("{} ({})", pr.proxy_name, pr.proxy_ip),
+                                    pr.proxy_id,
+                                    form_pid,
+                                    cx,
+                                )
+                            }))
+                            .child(
+                                Button::new("pf-manage-proxy")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Plus)
+                                    .label("添加代理")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.close_panel_modal(cx);
+                                        this.active_section = ActivitySection::Proxies;
+                                        cx.notify();
+                                    })),
+                            )
+                            .into_any_element(),
+                    ))
+                    // Mode-specific step-by-step instructions (matching bt-client bindPanel.vue)
+                    .child(self.render_panel_auth_guide(auth_mode, &theme))
+                    .into_any_element()
+            }
+            PanelModalMode::Install => self.render_panel_install_tab(
+                &ssh_hosts,
+                install_ssh_id,
+                &install_scripts,
+                install_idx,
+                &theme,
+                cx,
+            ),
+        };
+
+        div()
+            .id("panel-modal-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(hsla(0.0, 0.0, 0.0, 0.5))
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .occlude()
+            .child(
+                v_flex()
+                    .id("panel-modal-card")
+                    .w(px(540.0))
+                    .max_w_full()
+                    .max_h_full()
+                    .rounded(px(10.0))
+                    .bg(theme.background)
+                    .border_1()
+                    .border_color(theme.border)
+                    .overflow_hidden()
+                    .occlude()
+                    // Modal header
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .h(px(46.0))
+                            .px_5()
+                            .border_b_1()
+                            .border_color(theme.border)
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .text_color(theme.foreground)
+                                    .truncate()
+                                    .child(title_text),
+                            )
+                            .child(
+                                Button::new("panel-modal-close")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::X)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.close_panel_modal(cx);
+                                    })),
+                            ),
+                    )
+                    // Scrollable modal body
+                    .child(
+                        v_flex()
+                            .id("panel-modal-body")
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .p_5()
+                            .gap_4()
+                            .overflow_y_scroll()
+                            .when(!editing, |body| {
+                                body.child(
+                                    h_flex()
+                                        .w_full()
+                                        .p_1()
+                                        .gap_1()
+                                        .rounded(px(6.0))
+                                        .bg(theme.secondary)
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .child(
+                                            div().flex_1().child(
+                                                Button::new("pm-tab-bind")
+                                                    .w_full()
+                                                    .small()
+                                                    .when(modal_mode == PanelModalMode::Bind, |b| b.primary())
+                                                    .when(modal_mode != PanelModalMode::Bind, |b| b.ghost())
+                                                    .label("绑定已有面板")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.panel_modal_mode = PanelModalMode::Bind;
+                                                        this.panel_form_error.clear();
+                                                        cx.notify();
+                                                    })),
+                                            ),
+                                        )
+                                        .child(
+                                            div().flex_1().child(
+                                                Button::new("pm-tab-install")
+                                                    .w_full()
+                                                    .small()
+                                                    .when(modal_mode == PanelModalMode::Install, |b| b.primary())
+                                                    .when(modal_mode != PanelModalMode::Install, |b| b.ghost())
+                                                    .label("新装并绑定")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.panel_modal_mode = PanelModalMode::Install;
+                                                        this.panel_form_error.clear();
+                                                        this.load_install_scripts_if_empty(cx);
+                                                        cx.notify();
+                                                    })),
+                                            ),
+                                        ),
+                                )
+                            })
+                            .child(body_content),
+                    )
+                    // Inline error banner
+                    .when(!err_msg.is_empty(), |card| {
+                        card.child(
+                            div()
+                                .w_full()
+                                .px_5()
+                                .py_2()
+                                .bg(theme.danger.opacity(0.1))
+                                .border_t_1()
+                                .border_color(theme.danger.opacity(0.25))
+                                .text_xs()
+                                .text_color(theme.danger)
+                                .child(err_msg),
+                        )
+                    })
+                    // Modal footer
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .px_5()
+                            .py_3()
+                            .bg(theme.secondary.opacity(0.45))
+                            .border_t_1()
+                            .border_color(theme.border)
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                Button::new("btn-cancel-panel")
+                                    .outline()
+                                    .small()
+                                    .label(if modal_mode == PanelModalMode::Install { "关闭" } else { "取消" })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.close_panel_modal(cx);
+                                    })),
+                            )
+                            .when(modal_mode == PanelModalMode::Bind, |foot| {
+                                foot.child(
+                                    Button::new("btn-save-panel")
+                                        .primary()
+                                        .small()
+                                        .icon(IconName::Check)
+                                        .label(if editing { "保存" } else { "绑定" })
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.save_panel_form(window, cx);
+                                        })),
+                                )
+                            }),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_panel_auth_guide(
+        &self,
+        auth_mode: PanelAuthType,
+        theme: &Theme,
+    ) -> gpui_kit::AnyElement {
+        let mut box_el = v_flex()
+            .w_full()
+            .p_3()
+            .gap_1()
+            .rounded(px(6.0))
+            .bg(theme.secondary.opacity(0.55))
+            .border_1()
+            .border_color(theme.border.opacity(0.8))
+            .text_xs();
+
+        match auth_mode {
+            PanelAuthType::AppToken => {
+                for line in [
+                    "1. 在面板【软件商店】安装【堡塔APP】插件 1.2 以上版本",
+                    "2. 点击【复制绑定密钥】按钮获取绑定密钥",
+                    "3. 粘贴到上方【APP 密钥】输入框，并点击【绑定】按钮（自动解析面板地址）",
+                    "4. 回到【堡塔APP】插件上点击【确认】按钮完成绑定",
+                ] {
+                    box_el = box_el.child(div().text_color(theme.muted_foreground).child(line));
+                }
+            }
+            PanelAuthType::Api => {
+                box_el = box_el
+                    .child(
+                        div()
+                            .text_color(theme.muted_foreground)
+                            .child("1. 填写面板 URL 地址，示例：https://192.0.2.10:8888"),
+                    )
+                    .child(
+                        div()
+                            .text_color(theme.muted_foreground)
+                            .child("2. 打开面板，进入【面板设置】→【API接口配置】开启 API 接口"),
+                    )
+                    .child(
+                        div()
+                            .text_color(theme.danger)
+                            .child("3. 配置【IP白名单】：填入本机公网固定 IP，无固定 IP 请填星号 (*)"),
+                    )
+                    .child(
+                        div()
+                            .text_color(theme.muted_foreground)
+                            .child("4. 在【API接口配置】窗口复制【接口密钥】"),
+                    )
+                    .child(
+                        div()
+                            .text_color(theme.muted_foreground)
+                            .child("5. 粘贴到上方【接口密钥】输入框，并点击【绑定】按钮"),
+                    );
+            }
+            PanelAuthType::Account => {
+                box_el = box_el.child(
+                    div()
+                        .text_color(theme.muted_foreground)
+                        .child("适用于未开启 API / APP 插件的面板；打开时将通过本地反代自动注入 BasicAuth 凭据。"),
+                );
+            }
+            PanelAuthType::None => {
+                box_el = box_el.child(
+                    div()
+                        .text_color(theme.muted_foreground)
+                        .child("不保存自动登录凭据，点击面板后直接打开面板登录页面。"),
+                );
+            }
+        }
+        box_el.into_any_element()
+    }
+
+    fn render_panel_install_tab(
         &self,
         ssh_hosts: &[bt_core::SshHostInfo],
         install_ssh_id: Option<i64>,
@@ -459,190 +937,118 @@ impl MainWorkspace {
         cx: &mut Context<Self>,
     ) -> gpui_kit::AnyElement {
         v_flex()
-            .p_3()
-            .gap_2()
-            .rounded(px(6.0))
-            .bg(theme.secondary)
-            .border_1()
-            .border_color(theme.border)
+            .w_full()
+            .gap_3()
             .child(
                 div()
                     .text_xs()
-                    .font_semibold()
-                    .text_color(theme.foreground)
-                    .child("一键安装宝塔面板并自动开启 API 绑定（选择 SSH 主机 -> 自动在终端执行安装 -> 一键写入 api.json 并绑定）"),
+                    .text_color(theme.muted_foreground)
+                    .child("选择 SSH 主机并执行官方安装脚本，安装完成后可一键开启面板 API 并自动绑定。"),
             )
             .child(
-                h_flex()
-                    .gap_1()
-                    .flex_wrap()
-                    .items_center()
-                    .child(div().text_xs().text_color(theme.muted_foreground).child("目标主机:"))
-                    .children(ssh_hosts.iter().map(|h| {
-                        let hid = h.ssh_id;
-                        let sel = install_ssh_id == Some(hid);
-                        let btn = Button::new(format!("inst-ssh-{hid}"))
-                            .xsmall()
-                            .label(format!("{} ({})", h.title, h.host));
-                        let btn = if sel { btn.primary() } else { btn.outline() };
-                        btn.on_click(cx.listener(move |this, _, _, cx| {
-                            this.install_selected_ssh_id = Some(hid);
-                            cx.notify();
-                        }))
-                    })),
+                v_flex()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_medium()
+                            .text_color(theme.foreground)
+                            .child("目标 SSH 主机"),
+                    )
+                    .child(if ssh_hosts.is_empty() {
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child("尚未添加 SSH 主机，请先在「终端工作台」添加。")
+                            .into_any_element()
+                    } else {
+                        h_flex()
+                            .gap_1p5()
+                            .flex_wrap()
+                            .children(ssh_hosts.iter().map(|h| {
+                                let hid = h.ssh_id;
+                                let sel = install_ssh_id == Some(hid);
+                                let btn = Button::new(format!("inst-ssh-{hid}"))
+                                    .xsmall()
+                                    .label(format!("{} ({})", h.title, h.host));
+                                let btn = if sel { btn.primary() } else { btn.outline() };
+                                btn.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.install_selected_ssh_id = Some(hid);
+                                    cx.notify();
+                                }))
+                            }))
+                            .into_any_element()
+                    }),
             )
             .child(
-                h_flex()
-                    .gap_1()
-                    .flex_wrap()
-                    .items_center()
-                    .child(div().text_xs().text_color(theme.muted_foreground).child("安装脚本:"))
-                    .children(install_scripts.iter().enumerate().map(|(idx, sc)| {
-                        let sel = install_idx == idx;
-                        let btn = Button::new(format!("inst-sc-{idx}"))
-                            .xsmall()
-                            .label(sc.name.clone());
-                        let btn = if sel { btn.primary() } else { btn.outline() };
-                        btn.on_click(cx.listener(move |this, _, _, cx| {
-                            this.install_selected_script_idx = idx;
-                            cx.notify();
-                        }))
-                    })),
+                v_flex()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_medium()
+                            .text_color(theme.foreground)
+                            .child("安装脚本"),
+                    )
+                    .child(if install_scripts.is_empty() {
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child("正在获取官方安装脚本列表...")
+                            .into_any_element()
+                    } else {
+                        h_flex()
+                            .gap_1p5()
+                            .flex_wrap()
+                            .children(install_scripts.iter().enumerate().map(|(idx, sc)| {
+                                let sel = install_idx == idx;
+                                let btn = Button::new(format!("inst-sc-{idx}"))
+                                    .xsmall()
+                                    .label(sc.name.clone());
+                                let btn = if sel { btn.primary() } else { btn.outline() };
+                                btn.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.install_selected_script_idx = idx;
+                                    cx.notify();
+                                }))
+                            }))
+                            .into_any_element()
+                    }),
+            )
+            .child(
+                v_flex()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_medium()
+                            .text_color(theme.foreground)
+                            .child("安装完成后的面板地址（可选，用于自动绑定）"),
+                    )
+                    .child(Input::new(&self.install_panel_url_input)),
             )
             .child(
                 h_flex()
                     .gap_2()
-                    .items_center()
-                    .child(div().flex_1().child(Input::new(&self.install_panel_url_input)))
+                    .flex_wrap()
                     .child(
                         Button::new("btn-launch-bt-install")
                             .primary()
-                            .xsmall()
+                            .small()
                             .icon(IconName::Play)
                             .label("在终端执行安装脚本")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.run_oneclick_panel_install(window, cx);
+                                this.close_panel_modal(cx);
                             })),
                     )
                     .child(
                         Button::new("btn-enable-api-bind")
                             .outline()
-                            .xsmall()
+                            .small()
                             .icon(IconName::Check)
                             .label("开启面板 API 并自动绑定")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.auto_enable_panel_api_and_bind(cx);
-                            })),
-                    ),
-            )
-            .into_any_element()
-    }
-
-    fn render_panel_form_drawer(
-        &self,
-        editing: bool,
-        auth_mode: PanelAuthType,
-        form_gid: i64,
-        form_pid: i64,
-        groups: &[bt_core::PanelGroup],
-        proxies: &[bt_core::ProxyInfo],
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> gpui_kit::AnyElement {
-        v_flex()
-            .w_full()
-            .p_3()
-            .gap_2()
-            .rounded(px(6.0))
-            .bg(theme.secondary)
-            .border_1()
-            .border_color(theme.border)
-            .child(
-                div()
-                    .text_xs()
-                    .font_semibold()
-                    .text_color(theme.foreground)
-                    .child(if editing {
-                        "编辑宝塔面板（支持修改分组、代理路由与凭据）"
-                    } else {
-                        "添加宝塔面板（API / App Token / Basic Auth，经本地反代自动跳过自签名证书）"
-                    }),
-            )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(div().flex_1().child(Input::new(&self.pf_title)))
-                    .child(div().w(px(360.0)).child(Input::new(&self.pf_url))),
-            )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .flex_wrap()
-                    .child(div().text_xs().text_color(theme.muted_foreground).child("认证:"))
-                    .child(self.auth_mode_btn("pm-api", "API Token", PanelAuthType::Api, auth_mode, cx))
-                    .child(self.auth_mode_btn("pm-app", "App Token", PanelAuthType::AppToken, auth_mode, cx))
-                    .child(self.auth_mode_btn("pm-acc", "账号/Basic", PanelAuthType::Account, auth_mode, cx))
-                    .child(self.auth_mode_btn("pm-none", "直接打开", PanelAuthType::None, auth_mode, cx))
-                    .child(div().pl_2().text_xs().text_color(theme.muted_foreground).child("分组:"))
-                    .child(self.form_group_btn("pfg-0", "默认", 0, form_gid, cx))
-                    .children(groups.iter().map(|g| {
-                        self.form_group_btn(
-                            &format!("pfg-{}", g.group_id),
-                            &g.group_name,
-                            g.group_id,
-                            form_gid,
-                            cx,
-                        )
-                    })),
-            )
-            .child(
-                h_flex()
-                    .gap_1p5()
-                    .items_center()
-                    .flex_wrap()
-                    .child(div().text_xs().text_color(theme.muted_foreground).child("代理:"))
-                    .child(self.form_proxy_btn("pfp-0", "直连", 0, form_pid, cx))
-                    .children(proxies.iter().map(|pr| {
-                        self.form_proxy_btn(
-                            &format!("pfp-{}", pr.proxy_id),
-                            &pr.proxy_name,
-                            pr.proxy_id,
-                            form_pid,
-                            cx,
-                        )
-                    })),
-            )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(div().w(px(300.0)).child(Input::new(&self.pf_token)))
-                    .child(div().flex_1().child(Input::new(&self.pf_user)))
-                    .child(div().flex_1().child(Input::new(&self.pf_pass))),
-            )
-            .child(
-                h_flex()
-                    .justify_end()
-                    .gap_2()
-                    .child(
-                        Button::new("btn-cancel-panel")
-                            .ghost()
-                            .small()
-                            .label("取消")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.reset_panel_form(window, cx);
-                                this.show_add_panel_form = false;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("btn-save-panel")
-                            .primary()
-                            .small()
-                            .icon(IconName::Check)
-                            .label(if editing { "更新面板" } else { "保存面板" })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.save_panel_form(window, cx);
                             })),
                     ),
             )
@@ -740,8 +1146,10 @@ impl MainWorkspace {
     ) -> impl IntoElement + use<> {
         let btn = Button::new(id.to_string()).xsmall().label(label.to_string());
         let btn = if mode == current { btn.primary() } else { btn.outline() };
-        btn.on_click(cx.listener(move |this, _, _, cx| {
+        btn.on_click(cx.listener(move |this, _, window, cx| {
             this.panel_form_auth_type = mode;
+            this.panel_form_error.clear();
+            this.sync_panel_form_placeholders(window, cx);
             cx.notify();
         }))
     }
@@ -1756,9 +2164,76 @@ fn format_poll_time(ts: i64) -> String {
         .unwrap_or_else(|| "--:--:--".to_string())
 }
 
+/// Validates that a panel URL uses `http://` or `https://` and has a non-empty host.
+/// Preserves security entrance path (used for Account / Direct-open modes).
+pub fn validate_panel_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err("请输入面板 URL".into());
+    }
+    let (scheme, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        ("https://", r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        ("http://", r)
+    } else {
+        return Err("URL 格式不正确，请以 http:// 或 https:// 开头（例：https://192.0.2.10:8888）".into());
+    };
+    let authority = rest.split('/').next().unwrap_or("").trim();
+    if authority.is_empty() || authority.starts_with(':') {
+        return Err("URL 缺少主机地址，例：https://192.0.2.10:8888".into());
+    }
+    Ok(format!("{scheme}{rest}"))
+}
+
+/// Normalizes a BT-Panel API base URL to `scheme://host[:port]` (stripping any
+/// trailing security entrance path or query, matching `aaPanel/bt-client` `bindPanel.vue`).
+pub fn normalize_api_panel_url(raw: &str) -> Result<String, String> {
+    let valid = validate_panel_url(raw)?;
+    let (scheme, rest) = if let Some(r) = valid.strip_prefix("https://") {
+        ("https://", r)
+    } else {
+        ("http://", valid.strip_prefix("http://").unwrap_or(""))
+    };
+    let authority = rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if authority.is_empty() {
+        return Err("URL 格式不正确，例：https://192.0.2.10:8888".into());
+    }
+    Ok(format!("{scheme}{authority}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalizes_api_urls_and_validates_schemes() {
+        assert_eq!(
+            normalize_api_panel_url("https://192.0.2.10:8888/secret_entry").unwrap(),
+            "https://192.0.2.10:8888"
+        );
+        assert_eq!(
+            normalize_api_panel_url("http://panel.example.com:28888/").unwrap(),
+            "http://panel.example.com:28888"
+        );
+        assert_eq!(
+            normalize_api_panel_url("https://[2001:db8::1]:8888/login?a=1").unwrap(),
+            "https://[2001:db8::1]:8888"
+        );
+        assert_eq!(
+            normalize_api_panel_url("https://panel.example.com/entry").unwrap(),
+            "https://panel.example.com"
+        );
+        assert!(normalize_api_panel_url("192.0.2.10:8888").is_err());
+        assert!(normalize_api_panel_url("https://").is_err());
+        assert_eq!(
+            validate_panel_url("https://192.0.2.10:8888/my_entry/").unwrap(),
+            "https://192.0.2.10:8888/my_entry"
+        );
+    }
 
     #[test]
     fn masks_panel_urls_while_preserving_scheme_and_port() {

@@ -30,6 +30,14 @@ pub enum ActivitySection {
     Settings,
 }
 
+/// Top mode tab inside the Add Panel modal (matching `aaPanel/bt-client` `AddPanel/index.vue`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PanelModalMode {
+    #[default]
+    Bind,
+    Install,
+}
+
 /// Sub-sections inside the multi-host Batch Operations center.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BatchSubTab {

@@ -28,7 +28,7 @@ use gpui_kit::component::{
     ActiveTheme as _, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
-    input::{Editor, EditorState, Input, InputState},
+    input::{Editor, EditorState, Input, InputState, TextareaState},
     theme::{Theme, ThemeMode},
     v_flex,
 };
@@ -44,8 +44,8 @@ use uuid::Uuid;
 use gpui_webview::WebView;
 
 use crate::state::{
-    ActivitySection, AppServices, BatchSubTab, PanelWebViewTab, RemoteEditorTab, ReplayTab,
-    RightToolSection, TerminalTab, WorkspaceTab, detect_language_from_path,
+    ActivitySection, AppServices, BatchSubTab, PanelModalMode, PanelWebViewTab, RemoteEditorTab,
+    ReplayTab, RightToolSection, TerminalTab, WorkspaceTab, detect_language_from_path,
 };
 
 pub struct MainWorkspace {
@@ -114,18 +114,20 @@ pub struct MainWorkspace {
     pub term_cmd_input: Entity<InputState>,
     pub status_message: SharedString,
 
-    // Panel search, groups, one-click install & add/edit form
+    // Panel search, groups, modal (Bind / One-click Install) & add/edit form
     pub panel_search_input: Entity<InputState>,
-    pub show_add_panel_form: bool,
+    pub show_panel_modal: bool,
+    pub panel_modal_mode: PanelModalMode,
     pub show_panel_group_mgr: bool,
-    pub show_panel_install_form: bool,
+    pub show_panel_form_add_group: bool,
     pub editing_panel_id: i64,
     pub panel_form_auth_type: PanelAuthType,
     pub panel_form_group_id: i64,
     pub panel_form_proxy_id: i64,
+    pub panel_form_error: String,
     pub pf_title: Entity<InputState>,
     pub pf_url: Entity<InputState>,
-    pub pf_token: Entity<InputState>,
+    pub pf_token: Entity<TextareaState>,
     pub pf_user: Entity<InputState>,
     pub pf_pass: Entity<InputState>,
     pub new_panel_group_input: Entity<InputState>,
@@ -333,18 +335,24 @@ impl MainWorkspace {
             status_message: "就绪 · GPUI 硬件加速工作台".into(),
 
             panel_search_input: mk_input("搜索面板名称 / URL...", "", false, window, cx),
-            show_add_panel_form: false,
+            show_panel_modal: false,
+            panel_modal_mode: PanelModalMode::Bind,
             show_panel_group_mgr: false,
-            show_panel_install_form: false,
+            show_panel_form_add_group: false,
             editing_panel_id: 0,
-            panel_form_auth_type: PanelAuthType::Api,
+            panel_form_auth_type: PanelAuthType::AppToken,
             panel_form_group_id: 0,
             panel_form_proxy_id: 0,
-            pf_title: mk_input("面板名称 (如: 生产华东01)", "", false, window, cx),
-            pf_url: mk_input("面板地址 (如: https://192.0.2.10:8888)", "", false, window, cx),
-            pf_token: mk_input("API Token / App Token", "", false, window, cx),
-            pf_user: mk_input("BasicAuth 用户名 (可选)", "", false, window, cx),
-            pf_pass: mk_input("BasicAuth 密码 (可选)", "", true, window, cx),
+            panel_form_error: String::new(),
+            pf_title: mk_input("请输入面板备注名称（留空则使用面板地址）", "", false, window, cx),
+            pf_url: mk_input("例：https://192.0.2.10:8888", "", false, window, cx),
+            pf_token: cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .placeholder("请粘贴【堡塔APP】插件复制的绑定密钥（自动解析面板地址）")
+                    .auto_grow(3, 5)
+            }),
+            pf_user: mk_input("请输入用户名 / BasicAuth 用户名", "", false, window, cx),
+            pf_pass: mk_input("请输入密码 / BasicAuth 密码", "", true, window, cx),
             new_panel_group_input: mk_input("新面板分组名...", "", false, window, cx),
             install_scripts: Vec::new(),
             install_selected_ssh_id: None,
@@ -493,6 +501,12 @@ impl MainWorkspace {
         let mods = &event.keystroke.modifiers;
         let key = event.keystroke.key.as_str();
 
+        // Esc closes the Add/Edit Panel modal
+        if key.eq_ignore_ascii_case("escape") && self.show_panel_modal {
+            self.close_panel_modal(cx);
+            return;
+        }
+
         // F5 reloads active embedded Panel WebView
         if key.eq_ignore_ascii_case("f5") && !mods.control && !mods.alt {
             self.reload_active_webview(cx);
@@ -630,23 +644,80 @@ impl MainWorkspace {
     // Panel CRUD, Groups, Import/Export & One-Click Install Actions
     // -------------------------------------------------------------------------
 
+    pub fn sync_panel_form_placeholders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (url_ph, tok_ph) = match self.panel_form_auth_type {
+            PanelAuthType::AppToken => (
+                "由 APP 密钥自动解析",
+                "请粘贴【堡塔APP】插件复制的绑定密钥（自动解析面板地址）",
+            ),
+            PanelAuthType::Api => (
+                "例：https://192.0.2.10:8888",
+                "请输入面板 API 接口密钥",
+            ),
+            PanelAuthType::Account => (
+                "例：https://192.0.2.10:8888/安全入口",
+                "",
+            ),
+            PanelAuthType::None => (
+                "例：https://192.0.2.10:8888/安全入口",
+                "",
+            ),
+        };
+        self.pf_url
+            .update(cx, |s, cx| s.set_placeholder(url_ph, window, cx));
+        if !tok_ph.is_empty() {
+            self.pf_token
+                .update(cx, |s, cx| s.set_placeholder(tok_ph, window, cx));
+        }
+    }
+
     pub fn reset_panel_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.editing_panel_id = 0;
-        self.panel_form_auth_type = PanelAuthType::Api;
-        self.panel_form_group_id = 0;
+        self.panel_form_auth_type = PanelAuthType::AppToken;
+        self.panel_form_group_id = self.selected_panel_group.max(0);
         self.panel_form_proxy_id = 0;
+        self.panel_form_error.clear();
+        self.show_panel_form_add_group = false;
         self.pf_title.update(cx, |s, cx| s.set_value("", window, cx));
         self.pf_url.update(cx, |s, cx| s.set_value("", window, cx));
         self.pf_token.update(cx, |s, cx| s.set_value("", window, cx));
         self.pf_user.update(cx, |s, cx| s.set_value("", window, cx));
         self.pf_pass.update(cx, |s, cx| s.set_value("", window, cx));
+        self.sync_panel_form_placeholders(window, cx);
+    }
+
+    pub fn open_add_panel_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reset_panel_form(window, cx);
+        self.panel_modal_mode = PanelModalMode::Bind;
+        self.show_panel_modal = true;
+        cx.notify();
+    }
+
+    pub fn open_install_panel_modal(&mut self, cx: &mut Context<Self>) {
+        self.editing_panel_id = 0;
+        self.panel_form_error.clear();
+        self.show_panel_form_add_group = false;
+        self.panel_modal_mode = PanelModalMode::Install;
+        self.show_panel_modal = true;
+        self.load_install_scripts_if_empty(cx);
+        cx.notify();
+    }
+
+    pub fn close_panel_modal(&mut self, cx: &mut Context<Self>) {
+        self.show_panel_modal = false;
+        self.show_panel_form_add_group = false;
+        self.panel_form_error.clear();
+        cx.notify();
     }
 
     pub fn begin_edit_panel(&mut self, p: PanelInfo, window: &mut Window, cx: &mut Context<Self>) {
         self.editing_panel_id = p.panel_id;
+        self.panel_modal_mode = PanelModalMode::Bind;
         self.panel_form_auth_type = p.auth_type;
         self.panel_form_group_id = p.group_id;
         self.panel_form_proxy_id = p.proxy_id;
+        self.panel_form_error.clear();
+        self.show_panel_form_add_group = false;
         self.pf_title
             .update(cx, |s, cx| s.set_value(p.title, window, cx));
         self.pf_url
@@ -657,17 +728,80 @@ impl MainWorkspace {
             .update(cx, |s, cx| s.set_value(p.username, window, cx));
         self.pf_pass
             .update(cx, |s, cx| s.set_value(p.password, window, cx));
-        self.show_add_panel_form = true;
+        self.sync_panel_form_placeholders(window, cx);
+        self.show_panel_modal = true;
         cx.notify();
     }
 
     pub fn save_panel_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let title = self.pf_title.read(cx).value().trim().to_string();
-        let url = self.pf_url.read(cx).value().trim().to_string();
-        if url.is_empty() {
-            self.set_status("面板地址不能为空", cx);
-            return;
-        }
+        let raw_url = self.pf_url.read(cx).value().trim().to_string();
+        let raw_token = self.pf_token.read(cx).value().trim().to_string();
+        let username = self.pf_user.read(cx).value().trim().to_string();
+        let password = self.pf_pass.read(cx).value().to_string();
+        let auth = self.panel_form_auth_type;
+
+        let (resolved_url, resolved_token, resolved_user, resolved_pass) = match auth {
+            PanelAuthType::AppToken => {
+                if raw_token.is_empty() {
+                    self.panel_form_error = "请粘贴【堡塔APP】插件复制的绑定密钥".into();
+                    cx.notify();
+                    return;
+                }
+                match bt_core::crypto::parse_app_token(&raw_token) {
+                    Ok(parsed) => (parsed.url, raw_token, String::new(), String::new()),
+                    Err(e) => {
+                        self.panel_form_error = format!("APP 密钥格式无效：{e}");
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
+            PanelAuthType::Api => {
+                let norm_url = match crate::views::panel_manager::normalize_api_panel_url(&raw_url) {
+                    Ok(u) => u,
+                    Err(msg) => {
+                        self.panel_form_error = msg;
+                        cx.notify();
+                        return;
+                    }
+                };
+                if raw_token.is_empty() {
+                    self.panel_form_error = "请输入面板 API 接口密钥".into();
+                    cx.notify();
+                    return;
+                }
+                (norm_url, raw_token, String::new(), String::new())
+            }
+            PanelAuthType::Account => {
+                let norm_url = match crate::views::panel_manager::validate_panel_url(&raw_url) {
+                    Ok(u) => u,
+                    Err(msg) => {
+                        self.panel_form_error = msg;
+                        cx.notify();
+                        return;
+                    }
+                };
+                if username.is_empty() && !password.is_empty() {
+                    self.panel_form_error = "已填写密码时，请同时填写用户名".into();
+                    cx.notify();
+                    return;
+                }
+                (norm_url, String::new(), username, password)
+            }
+            PanelAuthType::None => {
+                let norm_url = match crate::views::panel_manager::validate_panel_url(&raw_url) {
+                    Ok(u) => u,
+                    Err(msg) => {
+                        self.panel_form_error = msg;
+                        cx.notify();
+                        return;
+                    }
+                };
+                (norm_url, String::new(), String::new(), String::new())
+            }
+        };
+
         let existing = if self.editing_panel_id > 0 {
             self.services
                 .db
@@ -681,23 +815,37 @@ impl MainWorkspace {
         info.panel_id = self.editing_panel_id;
         info.group_id = self.panel_form_group_id;
         info.proxy_id = self.panel_form_proxy_id;
-        info.title = if title.is_empty() { url.clone() } else { title };
-        info.url = url;
-        info.auth_type = self.panel_form_auth_type;
-        info.api_token = self.pf_token.read(cx).value().trim().to_string();
-        info.username = self.pf_user.read(cx).value().trim().to_string();
-        info.password = self.pf_pass.read(cx).value().to_string();
+        info.title = if title.is_empty() {
+            resolved_url.clone()
+        } else {
+            title
+        };
+        info.url = resolved_url;
+        info.auth_type = auth;
+        info.api_token = resolved_token;
+        info.username = resolved_user;
+        info.password = resolved_pass;
 
         match self.services.db.upsert_panel(&info) {
             Ok(saved_id) => {
                 self.panels = self.services.db.list_panels(None, None).unwrap_or_default();
                 let updated = self.editing_panel_id > 0;
                 self.reset_panel_form(window, cx);
-                self.show_add_panel_form = false;
+                self.show_panel_modal = false;
                 self.poll_single_panel_load(saved_id, cx);
-                self.set_status(if updated { "面板信息已更新" } else { "面板已保存" }, cx);
+                let msg = if updated {
+                    "面板信息已更新"
+                } else if auth == PanelAuthType::AppToken {
+                    "已添加面板，请确认已在【堡塔APP】插件点击【确认】完成绑定"
+                } else {
+                    "面板已绑定"
+                };
+                self.set_status(msg, cx);
             }
-            Err(e) => self.set_status(format!("保存面板失败: {e}"), cx),
+            Err(e) => {
+                self.panel_form_error = format!("保存面板失败：{e}");
+                cx.notify();
+            }
         }
     }
 
@@ -774,11 +922,16 @@ impl MainWorkspace {
         if name.is_empty() {
             return;
         }
-        let _ = self.services.db.create_panel_group(&name);
-        self.panel_groups = self.services.db.list_panel_groups().unwrap_or_default();
-        self.new_panel_group_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
-        self.set_status(format!("已创建面板分组「{name}」"), cx);
+        if let Ok(new_gid) = self.services.db.create_panel_group(&name) {
+            self.panel_groups = self.services.db.list_panel_groups().unwrap_or_default();
+            if self.show_panel_modal {
+                self.panel_form_group_id = new_gid;
+                self.show_panel_form_add_group = false;
+            }
+            self.new_panel_group_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.set_status(format!("已创建面板分组「{name}」"), cx);
+        }
     }
 
     pub fn delete_panel_group_action(&mut self, gid: i64, cx: &mut Context<Self>) {
@@ -942,10 +1095,14 @@ impl MainWorkspace {
                         ..Default::default()
                     });
                     ws.panels = ws.services.db.list_panels(None, None).unwrap_or_default();
-                    ws.show_panel_install_form = false;
+                    ws.show_panel_modal = false;
+                    ws.panel_form_error.clear();
                     ws.set_status(format!("已自动开启 API 并绑定面板: {panel_url}"), cx);
                 }
-                Err(e) => ws.set_status(format!("自动开启面板 API 失败: {e}"), cx),
+                Err(e) => {
+                    ws.panel_form_error = format!("自动开启面板 API 失败：{e}");
+                    ws.set_status(format!("自动开启面板 API 失败: {e}"), cx);
+                }
             });
         })
         .detach();
@@ -4299,6 +4456,7 @@ impl Render for MainWorkspace {
             && (!active_is_panel_webview || self.right_tool == RightToolSection::Downloads);
 
         v_flex()
+            .relative()
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
@@ -4347,6 +4505,9 @@ impl Render for MainWorkspace {
                     .when(show_right_rail, |row| row.child(self.render_right_rail_strip(cx))),
             )
             .child(self.render_status_bar(cx))
+            .when(self.show_panel_modal, |root| {
+                root.child(self.render_panel_modal(cx))
+            })
             .into_any_element()
     }
 }
