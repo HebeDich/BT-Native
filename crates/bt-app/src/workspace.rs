@@ -3,7 +3,7 @@
 //! - Multi-panel dashboard (add/edit, groups, proxy binding, import/export, auto-poll, 1-click install & API bind)
 //! - Multi-host SSH & Windows RDP workbench (add/edit, groups, proxy, test connection, backup import/export)
 //! - Full SFTP file manager (touch, mkdir, upload, download, rename, chmod/chown, remote syntax-highlighted Editor)
-//! - Embedded Panel WebView toolbar (Back/Forward/Reload/External/Download Manager)
+//! - Full-bleed embedded Panel WebView (`F5`/`Ctrl+R` reload, `Ctrl+F` find, `Ctrl+`/`-`/`0` zoom)
 //! - Native Rust multi-host parallel Batch Operations + audit log
 //! - BT Cloud encrypted sync + keyboard shortcuts (Ctrl+1..9, Ctrl+Tab, Ctrl+W)
 
@@ -536,6 +536,21 @@ impl MainWorkspace {
             }
         } else if key.eq_ignore_ascii_case("r") {
             self.reload_active_webview(cx);
+        } else if matches!(key, "+" | "=" | "-" | "0") {
+            if let Some(id) = self.active_tab_id {
+                if self
+                    .tabs
+                    .iter()
+                    .any(|t| t.id() == id && matches!(t, WorkspaceTab::PanelWebView(_)))
+                {
+                    let delta = match key {
+                        "+" | "=" => Some(0.1),
+                        "-" => Some(-0.1),
+                        _ => None,
+                    };
+                    self.webview_adjust_zoom(id, delta, cx);
+                }
+            }
         } else if key.len() == 1 {
             if let Ok(num) = key.parse::<usize>() {
                 if (1..=9).contains(&num) && num <= self.tabs.len() {
@@ -1000,7 +1015,6 @@ impl MainWorkspace {
         let services = self.services.clone();
         let tab_id = Uuid::new_v4();
         let title: SharedString = panel.title.clone().into();
-        let remote_url = panel.url.clone();
 
         if !use_external {
             #[cfg(feature = "webview")]
@@ -1013,14 +1027,12 @@ impl MainWorkspace {
                 id: tab_id,
                 panel_id,
                 title: title.clone(),
-                remote_url: remote_url.clone(),
                 local_url: String::new(),
-                gateway_port: 0,
                 #[cfg(feature = "webview")]
                 webview: Some(webview_entity),
                 find_open: false,
                 zoom: 1.0,
-                status_msg: "正在获取免密令牌并初始化本地反代...".into(),
+                load_error: None,
             }));
             self.active_tab_id = Some(tab_id);
             self.active_section = ActivitySection::Terminals;
@@ -1033,7 +1045,7 @@ impl MainWorkspace {
 
         cx.spawn(async move |this, cx| {
             let tokio = services.tokio.clone();
-            let result: anyhow::Result<(u16, String)> = tokio
+            let result: anyhow::Result<String> = tokio
                 .spawn(async move {
                     let proxy = services.db.get_proxy(panel.proxy_id).ok().flatten();
                     let client = PanelClient::build(proxy.as_ref(), Duration::from_secs(8))?;
@@ -1044,30 +1056,26 @@ impl MainWorkspace {
                             panel.url.clone()
                         }
                     };
-                    let (addr, mapped_url) = services
+                    let (_addr, mapped_url) = services
                         .gateway
                         .ensure_panel(&panel, proxy, &login_url)
                         .await?;
-                    Ok((addr.port(), mapped_url))
+                    Ok(mapped_url)
                 })
                 .await
                 .unwrap_or_else(|e| Err(anyhow::anyhow!(e)));
 
             let _ = this.update(cx, |ws, cx| match result {
-                Ok((port, mapped_url)) => {
+                Ok(mapped_url) => {
                     if use_external {
                         let _ = open::that(&mapped_url);
-                        ws.set_status(
-                            format!("已在系统浏览器打开 (经本地反代 127.0.0.1:{port})"),
-                            cx,
-                        );
+                        ws.set_status(format!("已在系统浏览器打开面板「{title}」"), cx);
                     } else {
                         if let Some(WorkspaceTab::PanelWebView(tab)) =
                             ws.tabs.iter_mut().find(|t| t.id() == tab_id)
                         {
-                            tab.gateway_port = port;
                             tab.local_url = mapped_url.clone();
-                            tab.status_msg = format!("反代就绪 · 127.0.0.1:{port} -> {}", tab.remote_url);
+                            tab.load_error = None;
                             #[cfg(feature = "webview")]
                             if let Some(ref wv) = tab.webview {
                                 wv.update(cx, |view, _| {
@@ -1075,14 +1083,14 @@ impl MainWorkspace {
                                 });
                             }
                         }
-                        ws.set_status(format!("面板「{title}」已加载 (127.0.0.1:{port})"), cx);
+                        ws.set_status(format!("面板「{title}」已加载"), cx);
                     }
                 }
                 Err(err) => {
                     if let Some(WorkspaceTab::PanelWebView(tab)) =
                         ws.tabs.iter_mut().find(|t| t.id() == tab_id)
                     {
-                        tab.status_msg = format!("反代启动失败: {err}");
+                        tab.load_error = Some(format!("面板加载失败: {err}"));
                     }
                     ws.set_status(format!("打开面板失败: {err}"), cx);
                 }
@@ -4116,171 +4124,27 @@ impl MainWorkspace {
             }
             WorkspaceTab::PanelWebView(p) => {
                 let tid = p.id;
+                #[cfg(not(feature = "webview"))]
                 let local_url = p.local_url.clone();
-                let status = p.status_msg.clone();
+                let load_error = p.load_error.clone();
                 let find_open = p.find_open;
-                let zoom_pct = (p.zoom * 100.0).round() as i32;
                 #[cfg(feature = "webview")]
                 let wv = p.webview.clone();
-                #[cfg(feature = "webview")]
-                let wv_back = wv.clone();
-                #[cfg(feature = "webview")]
-                let wv_fwd = wv.clone();
-                #[cfg(feature = "webview")]
-                let wv_rel = wv.clone();
 
                 v_flex()
                     .size_full()
-                    .child(
-                        h_flex()
-                            .h(px(34.0))
-                            .px_2p5()
-                            .bg(theme.secondary)
-                            .border_b_1()
-                            .border_color(theme.border)
-                            .justify_between()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                h_flex()
-                                    .gap_1()
-                                    .items_center()
-                                    .child({
-                                        #[cfg(feature = "webview")]
-                                        {
-                                            h_flex()
-                                                .gap_0p5()
-                                                .child(
-                                                    Button::new("wv-back")
-                                                        .ghost()
-                                                        .xsmall()
-                                                        .icon(IconName::ArrowLeft)
-                                                        .tooltip("后退")
-                                                        .on_click(move |_, _, cx| {
-                                                            if let Some(ref w) = wv_back {
-                                                                w.update(cx, |v, _| {
-                                                                    let _ = v.back();
-                                                                });
-                                                            }
-                                                        }),
-                                                )
-                                                .child(
-                                                    Button::new("wv-fwd")
-                                                        .ghost()
-                                                        .xsmall()
-                                                        .icon(IconName::ArrowRight)
-                                                        .tooltip("前进")
-                                                        .on_click(move |_, _, cx| {
-                                                            if let Some(ref w) = wv_fwd {
-                                                                w.update(cx, |v, _| {
-                                                                    let _ = v.forward();
-                                                                });
-                                                            }
-                                                        }),
-                                                )
-                                                .child(
-                                                    Button::new("wv-reload")
-                                                        .ghost()
-                                                        .xsmall()
-                                                        .icon(IconName::RefreshCw)
-                                                        .tooltip("刷新面板页面 (F5)")
-                                                        .on_click(move |_, _, cx| {
-                                                            if let Some(ref w) = wv_rel {
-                                                                w.update(cx, |v, _| {
-                                                                    let _ = v.raw().reload();
-                                                                });
-                                                            }
-                                                        }),
-                                                )
-                                                .into_any_element()
-                                        }
-                                        #[cfg(not(feature = "webview"))]
-                                        div().into_any_element()
-                                    })
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.foreground)
-                                            .child(status),
-                                    ),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap_1()
-                                    .items_center()
-                                    .child(
-                                        Button::new("wv-find-toggle")
-                                            .xsmall()
-                                            .when(find_open, |b| b.primary())
-                                            .when(!find_open, |b| b.ghost())
-                                            .icon(IconName::Search)
-                                            .tooltip("页内查找 (Ctrl+F)")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if let Some(WorkspaceTab::PanelWebView(tab)) =
-                                                    this.tabs.iter_mut().find(|t| t.id() == tid)
-                                                {
-                                                    tab.find_open = !tab.find_open;
-                                                }
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("wv-zoom-out")
-                                            .ghost()
-                                            .xsmall()
-                                            .label("-")
-                                            .tooltip("缩小页面")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.webview_adjust_zoom(tid, Some(-0.1), cx);
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("wv-zoom-reset")
-                                            .ghost()
-                                            .xsmall()
-                                            .label(format!("{zoom_pct}%"))
-                                            .tooltip("重置 100% 缩放")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.webview_adjust_zoom(tid, None, cx);
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("wv-zoom-in")
-                                            .ghost()
-                                            .xsmall()
-                                            .label("+")
-                                            .tooltip("放大页面")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.webview_adjust_zoom(tid, Some(0.1), cx);
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("wv-dl-mgr")
-                                            .outline()
-                                            .xsmall()
-                                            .icon(IconName::Download)
-                                            .label("下载记录")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.right_tool = RightToolSection::Downloads;
-                                                this.right_drawer_open = true;
-                                                this.reload_panel_downloads(cx);
-                                            })),
-                                    )
-                                    .when(!local_url.is_empty(), |el| {
-                                        let u = local_url.clone();
-                                        el.child(
-                                            Button::new("wv-ext-open")
-                                                .outline()
-                                                .xsmall()
-                                                .icon(IconName::ExternalLink)
-                                                .label("外部浏览器")
-                                                .on_click(move |_, _, _| {
-                                                    let _ = open::that(&u);
-                                                }),
-                                        )
-                                    }),
-                            ),
-                    )
+                    .when_some(load_error, |el, err| {
+                        el.child(
+                            h_flex()
+                                .h(px(30.0))
+                                .px_3()
+                                .bg(theme.secondary)
+                                .border_b_1()
+                                .border_color(theme.border)
+                                .items_center()
+                                .child(div().text_xs().text_color(theme.danger).child(err)),
+                        )
+                    })
                     // Inline WebView Find-in-Page Bar (Ctrl+F)
                     .when(find_open, |el| {
                         el.child(
@@ -4340,12 +4204,30 @@ impl MainWorkspace {
                         }
                         #[cfg(not(feature = "webview"))]
                         {
-                            div()
+                            v_flex()
                                 .flex_1()
                                 .p_4()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child("当前构建未启用 webview 特性，请点击右上角「外部浏览器」经由本地反代访问。")
+                                .gap_2()
+                                .items_start()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("当前构建未启用内嵌 WebView 特性，请在外部浏览器中打开。"),
+                                )
+                                .when(!local_url.is_empty(), |el| {
+                                    let u = local_url.clone();
+                                    el.child(
+                                        Button::new("wv-ext-open")
+                                            .outline()
+                                            .xsmall()
+                                            .icon(IconName::ExternalLink)
+                                            .label("在外部浏览器打开")
+                                            .on_click(move |_, _, _| {
+                                                let _ = open::that(&u);
+                                            }),
+                                    )
+                                })
                                 .into_any_element()
                         }
                     })

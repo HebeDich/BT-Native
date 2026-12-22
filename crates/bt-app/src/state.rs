@@ -77,14 +77,14 @@ pub struct PanelWebViewTab {
     pub id: Uuid,
     pub panel_id: i64,
     pub title: SharedString,
-    pub remote_url: String,
+    #[allow(dead_code)]
     pub local_url: String,
-    pub gateway_port: u16,
     #[cfg(feature = "webview")]
     pub webview: Option<Entity<WebView>>,
     pub find_open: bool,
+    #[allow(dead_code)]
     pub zoom: f64,
-    pub status_msg: String,
+    pub load_error: Option<String>,
 }
 
 pub struct RemoteEditorTab {
