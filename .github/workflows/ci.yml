@@ -16,12 +16,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: ilammy/msvc-dev-cmd@v1
+
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
 
       - name: Run workspace tests
         run: cargo test --workspace
+
+      - name: Check all targets
+        run: cargo check --workspace --all-targets
 
       - name: Build without embedded webview
         run: cargo check -p bt-app --no-default-features

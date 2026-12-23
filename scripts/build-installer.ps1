@@ -70,7 +70,11 @@ New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
 try {
     if (-not $SkipCargoBuild) {
         Write-Host "[1/4] Building LTO-optimized release binary (bt-app.exe)..." -ForegroundColor Cyan
-        & cargo $Toolchain build --release -p bt-app
+        if ([string]::IsNullOrWhiteSpace($Toolchain)) {
+            & cargo build --release -p bt-app
+        } else {
+            & cargo $Toolchain build --release -p bt-app
+        }
         if ($LASTEXITCODE -ne 0) {
             throw "cargo build --release failed with exit code $LASTEXITCODE"
         }
