@@ -34,3 +34,5 @@ uuid.workspace = true
 dashmap.workspace = true
 parking_lot.workspace = true
 directories.workspace = true
+regex.workspace = true
+encoding_rs.workspace = true

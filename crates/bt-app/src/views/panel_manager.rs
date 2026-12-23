@@ -6,12 +6,16 @@
 //! - Structured, at-a-glance panel cards (4-zone layout: Identity/Status/Pin, Endpoint + 2x2 Config Spec,
 //!   2x2 Semantic Telemetry Gauges + Net IO/Sync Timestamp, and Action Bar)
 
-use bt_core::{DiskMountInfo, PanelAuthType, PanelInfo, PanelLoadSnapshot};
+use bt_core::{
+    DiskMountInfo, ExpireState, PanelAuthType, PanelInfo, PanelLoadSnapshot, evaluate_expire_state,
+    format_expire_date,
+};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
     clipboard::Clipboard,
+    date_picker::DatePicker,
     h_flex,
     input::{Input, Textarea},
     theme::Theme,
@@ -23,7 +27,10 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled, Window, div, hsla, px, relative,
 };
 
-use crate::state::{ActivitySection, PanelModalMode};
+use crate::state::{
+    ActivitySection, ConfirmAction, PanelModalMode, date_picker_to_expire_ts,
+    server_expire_presets,
+};
 use crate::workspace::MainWorkspace;
 
 struct PanelCardMeta {
@@ -48,7 +55,9 @@ impl MainWorkspace {
         let show_groups = self.show_panel_group_mgr;
         let auto_poll = self.settings.auto_poll_panels;
 
-        // Compute status summary across currently visible panels
+        // Compute status summary across currently visible panels (and expiration alerts across all panels)
+        let now_ts = chrono::Utc::now().timestamp();
+        let expire_only = self.panel_expire_filter_only;
         let mut online_cnt = 0usize;
         let mut offline_cnt = 0usize;
         let mut pending_cnt = 0usize;
@@ -59,6 +68,16 @@ impl MainWorkspace {
                 None => pending_cnt += 1,
             }
         }
+        let mut expired_cnt = 0usize;
+        let mut expiring_soon_cnt = 0usize;
+        for p in &self.panels {
+            match evaluate_expire_state(p.end_time, now_ts) {
+                ExpireState::Expired(_) => expired_cnt += 1,
+                ExpireState::Soon(_) => expiring_soon_cnt += 1,
+                _ => {}
+            }
+        }
+        let expire_alert_total = expired_cnt + expiring_soon_cnt;
 
         // Responsive equal-width column count based on live stage width
         let avail_w = (f32::from(window.viewport_size().width) - 76.0).max(320.0);
@@ -229,7 +248,7 @@ impl MainWorkspace {
                                     })),
                             ),
                     )
-                    .when(!panels.is_empty(), |bar| {
+                    .when(!self.panels.is_empty(), |bar| {
                         bar.child(
                             h_flex()
                                 .gap_2p5()
@@ -294,6 +313,30 @@ impl MainWorkspace {
                                                     .child(format!("待检 {pending_cnt}")),
                                             ),
                                     )
+                                })
+                                .when(expire_alert_total > 0 || expire_only, |s| {
+                                    let label = if expired_cnt > 0 && expiring_soon_cnt > 0 {
+                                        format!("过期 {expired_cnt} · 临期 {expiring_soon_cnt}")
+                                    } else if expired_cnt > 0 {
+                                        format!("已过期 {expired_cnt}")
+                                    } else if expiring_soon_cnt > 0 {
+                                        format!("临期 {expiring_soon_cnt}")
+                                    } else {
+                                        "临期筛选".to_string()
+                                    };
+                                    s.child(
+                                        Button::new("btn-filter-expiring")
+                                            .xsmall()
+                                            .when(expire_only, |b| b.primary())
+                                            .when(!expire_only, |b| b.ghost())
+                                            .label(label)
+                                            .tooltip("筛选 30 天内到期或已过期的服务器")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.panel_expire_filter_only =
+                                                    !this.panel_expire_filter_only;
+                                                cx.notify();
+                                            })),
+                                    )
                                 }),
                         )
                     }),
@@ -311,16 +354,90 @@ impl MainWorkspace {
                     .child(if panels.is_empty() {
                         v_flex()
                             .w_full()
-                            .py_12()
+                            .py_16()
                             .items_center()
                             .justify_center()
-                            .gap_2()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .size(px(48.0))
+                                    .rounded_full()
+                                    .bg(theme.secondary)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .text_color(theme.muted_foreground)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(IconName::Server),
+                            )
                             .child(
                                 div()
                                     .text_sm()
-                                    .text_color(theme.muted_foreground)
-                                    .child("尚未添加宝塔面板 — 支持「添加面板」「导入 bt-client 备份」或「一键装面板」"),
+                                    .font_semibold()
+                                    .text_color(theme.foreground)
+                                    .child(if expire_only {
+                                        "当前没有即将到期或已过期的面板"
+                                    } else {
+                                        "还没有添加任何宝塔面板"
+                                    }),
                             )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(if expire_only {
+                                        "可清除筛选查看全部面板，或在编辑面板时设置到期时间。"
+                                    } else {
+                                        "支持通过堡塔 APP 插件、API 密钥、备份导入或一键安装快速接入。"
+                                    }),
+                            )
+                            .child(if expire_only {
+                                Button::new("btn-clear-expire-filter")
+                                    .outline()
+                                    .small()
+                                    .label("显示全部面板")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.panel_expire_filter_only = false;
+                                        cx.notify();
+                                    }))
+                                    .into_any_element()
+                            } else {
+                                h_flex()
+                                    .pt_1()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("empty-add-panel")
+                                            .primary()
+                                            .small()
+                                            .icon(IconName::Plus)
+                                            .label("添加面板")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_add_panel_modal(window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("empty-import-panels")
+                                            .outline()
+                                            .small()
+                                            .icon(IconName::Upload)
+                                            .label("导入备份")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.import_panels_with_dialog(cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("empty-install-panel")
+                                            .outline()
+                                            .small()
+                                            .icon(IconName::Terminal)
+                                            .label("一键装面板")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.open_install_panel_modal(cx);
+                                            })),
+                                    )
+                                    .into_any_element()
+                            })
                             .into_any_element()
                     } else {
                         let mut rows = Vec::new();
@@ -380,6 +497,7 @@ impl MainWorkspace {
             )
             .children(groups.iter().map(|g| {
                 let gid = g.group_id;
+                let gname = g.group_name.clone();
                 h_flex()
                     .gap_1()
                     .px_2()
@@ -396,7 +514,13 @@ impl MainWorkspace {
                             .xsmall()
                             .icon(IconName::X)
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.delete_panel_group_action(gid, cx);
+                                this.request_confirm(
+                                    ConfirmAction::DeletePanelGroup {
+                                        id: gid,
+                                        name: gname.clone(),
+                                    },
+                                    cx,
+                                );
                             })),
                     )
             }))
@@ -455,6 +579,22 @@ impl MainWorkspace {
             if u.is_empty() { None } else { Some(u) }
         } else {
             None
+        };
+
+        let expire_preview: Option<(Hsla, String)> = {
+            let ts = date_picker_to_expire_ts(self.pf_expire.read(cx).date());
+            if ts <= 0 {
+                None
+            } else {
+                let now = chrono::Utc::now().timestamp();
+                match evaluate_expire_state(ts, now) {
+                    ExpireState::Expired(d) => Some((theme.danger, format!("已过期 {d} 天"))),
+                    ExpireState::Soon(0) => Some((theme.warning, "今日到期".into())),
+                    ExpireState::Soon(d) => Some((theme.warning, format!("剩余 {d} 天（即将到期）"))),
+                    ExpireState::Normal(d) => Some((theme.success, format!("剩余 {d} 天"))),
+                    ExpireState::Unset => None,
+                }
+            }
         };
 
         let form_row = |label: &'static str, content: gpui_kit::AnyElement| {
@@ -683,6 +823,31 @@ impl MainWorkspace {
                                         cx.notify();
                                     })),
                             )
+                            .into_any_element(),
+                    ))
+                    // Optional server expiration date & renewal price (common across all auth modes)
+                    .child(form_row(
+                        "到期时间",
+                        v_flex()
+                            .w_full()
+                            .gap_1()
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .gap_2()
+                                    .child(
+                                        div().flex_1().child(
+                                            DatePicker::new(&self.pf_expire)
+                                                .cleanable(true)
+                                                .presets(server_expire_presets())
+                                                .placeholder("选择到期日期（留空为长期）"),
+                                        ),
+                                    )
+                                    .child(div().w(px(150.0)).child(Input::new(&self.pf_renew_price))),
+                            )
+                            .when_some(expire_preview.clone(), |col, (color, text)| {
+                                col.child(div().text_xs().text_color(color).child(text))
+                            })
                             .into_any_element(),
                     ))
                     // Mode-specific step-by-step instructions (matching bt-client bindPanel.vue)
@@ -1189,6 +1354,36 @@ impl MainWorkspace {
             _ => None,
         };
 
+        let now_ts = chrono::Utc::now().timestamp();
+        let expire_state = evaluate_expire_state(panel.end_time, now_ts);
+        let expire_date_str = format_expire_date(panel.end_time);
+        let renew_price = panel.renew_price.trim().to_string();
+        let expire_header_badge: Option<(String, Hsla, Hsla)> = match expire_state {
+            ExpireState::Expired(d) => Some((
+                format!("已过期 {d}天"),
+                theme.danger,
+                theme.danger.opacity(0.15),
+            )),
+            ExpireState::Soon(0) => Some((
+                "今日到期".into(),
+                theme.warning,
+                theme.warning.opacity(0.18),
+            )),
+            ExpireState::Soon(d) => Some((
+                format!("剩 {d}天"),
+                theme.warning,
+                theme.warning.opacity(0.16),
+            )),
+            _ => None,
+        };
+        let expire_row_info: Option<(String, Hsla)> = match expire_state {
+            ExpireState::Expired(d) => Some((format!("{expire_date_str} (已过期 {d}天)"), theme.danger)),
+            ExpireState::Soon(0) => Some((format!("{expire_date_str} (今日到期)"), theme.warning)),
+            ExpireState::Soon(d) => Some((format!("{expire_date_str} (剩 {d}天)"), theme.warning)),
+            ExpireState::Normal(d) => Some((format!("{expire_date_str} ({d}天)"), theme.foreground)),
+            ExpireState::Unset => None,
+        };
+
         let (auth_value, auth_warn) = match panel.auth_type {
             PanelAuthType::Api => {
                 if panel.api_token.trim().is_empty() {
@@ -1349,6 +1544,19 @@ impl MainWorkspace {
                                                 .text_xs()
                                                 .text_color(theme.muted_foreground)
                                                 .child(ver),
+                                        )
+                                    })
+                                    .when_some(expire_header_badge, |el, (label, fg, bg)| {
+                                        el.child(
+                                            div()
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded(px(4.0))
+                                                .bg(bg)
+                                                .text_xs()
+                                                .font_medium()
+                                                .text_color(fg)
+                                                .child(label),
                                         )
                                     })
                                     .when_some(edition_badge, |el, (label, fg, bg)| {
@@ -1517,7 +1725,37 @@ impl MainWorkspace {
                                                 theme.foreground,
                                                 &theme,
                                             )),
-                                    ),
+                                    )
+                                    .when(expire_row_info.is_some() || !renew_price.is_empty(), |rows| {
+                                        let (exp_val, exp_col) = expire_row_info
+                                            .clone()
+                                            .unwrap_or_else(|| ("未设置".to_string(), theme.muted_foreground));
+                                        let price_val = if renew_price.is_empty() {
+                                            "未填".to_string()
+                                        } else {
+                                            renew_price.clone()
+                                        };
+                                        rows.child(
+                                            h_flex()
+                                                .w_full()
+                                                .gap_3()
+                                                .items_center()
+                                                .child(spec_kv_cell(
+                                                    "到期",
+                                                    &exp_val,
+                                                    exp_col,
+                                                    &theme,
+                                                ))
+                                                .when(!renew_price.is_empty(), |r| {
+                                                    r.child(spec_kv_cell(
+                                                        "续费",
+                                                        &price_val,
+                                                        theme.muted_foreground,
+                                                        &theme,
+                                                    ))
+                                                }),
+                                        )
+                                    }),
                             ),
                     )
                     // ---------------------------------------------------------
@@ -1577,16 +1815,23 @@ impl MainWorkspace {
                                         this.begin_edit_panel(panel_edit.clone(), window, cx);
                                     })),
                             )
-                            .child(
+                            .child({
+                                let del_title = panel.title.clone();
                                 Button::new(format!("del-panel-{pid}"))
                                     .ghost()
                                     .xsmall()
                                     .icon(IconName::Trash)
                                     .tooltip("删除面板")
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.delete_panel(pid, cx);
-                                    })),
-                            ),
+                                        this.request_confirm(
+                                            ConfirmAction::DeletePanel {
+                                                id: pid,
+                                                title: del_title.clone(),
+                                            },
+                                            cx,
+                                        );
+                                    }))
+                            }),
                     ),
             )
             .into_any_element()

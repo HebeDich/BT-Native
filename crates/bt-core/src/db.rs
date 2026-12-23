@@ -96,7 +96,9 @@ impl BtDatabase {
                 proxy_id INTEGER DEFAULT 0,
                 common_use INTEGER DEFAULT 0,
                 area TEXT DEFAULT "",
-                current_disk TEXT DEFAULT ""
+                current_disk TEXT DEFAULT "",
+                end_time INTEGER DEFAULT 0,
+                renew_price TEXT DEFAULT ""
             );
 
             CREATE TABLE IF NOT EXISTS panel_group (
@@ -147,7 +149,9 @@ impl BtDatabase {
                 os_name TEXT DEFAULT "Linux",
                 mstsc_options TEXT DEFAULT "{}",
                 area TEXT DEFAULT "",
-                sort INTEGER DEFAULT 0
+                sort INTEGER DEFAULT 0,
+                end_time INTEGER DEFAULT 0,
+                renew_price TEXT DEFAULT ""
             );
 
             CREATE TABLE IF NOT EXISTS ssh_group (
@@ -326,8 +330,12 @@ impl BtDatabase {
         )?;
         // Ensure forward-compatible columns when opening an existing legacy bt-client data.db
         Self::ensure_column(&conn, "panel_info", "current_disk", "TEXT DEFAULT \"\"")?;
+        Self::ensure_column(&conn, "panel_info", "end_time", "INTEGER DEFAULT 0")?;
+        Self::ensure_column(&conn, "panel_info", "renew_price", "TEXT DEFAULT \"\"")?;
         Self::ensure_column(&conn, "ssh_info", "key_passphrase", "TEXT DEFAULT \"\"")?;
         Self::ensure_column(&conn, "ssh_info", "sort", "INTEGER DEFAULT 0")?;
+        Self::ensure_column(&conn, "ssh_info", "end_time", "INTEGER DEFAULT 0")?;
+        Self::ensure_column(&conn, "ssh_info", "renew_price", "TEXT DEFAULT \"\"")?;
         Ok(())
     }
 
@@ -398,7 +406,7 @@ impl BtDatabase {
         let mut sql = String::from(
             "SELECT panel_id, group_id, title, url, auth_type, api_token, admin_path,
                     username, password, addtime, status, ov, server_id, proxy_id,
-                    common_use, area, current_disk
+                    common_use, area, current_disk, end_time, renew_price
              FROM panel_info WHERE 1=1",
         );
         let mut conds: Vec<rusqlite::types::Value> = Vec::new();
@@ -431,7 +439,7 @@ impl BtDatabase {
         let mut stmt = conn.prepare(
             "SELECT panel_id, group_id, title, url, auth_type, api_token, admin_path,
                     username, password, addtime, status, ov, server_id, proxy_id,
-                    common_use, area, current_disk
+                    common_use, area, current_disk, end_time, renew_price
              FROM panel_info WHERE panel_id = ?1",
         )?;
         let res = stmt
@@ -455,8 +463,9 @@ impl BtDatabase {
                 "UPDATE panel_info SET
                     group_id=?1, title=?2, url=?3, auth_type=?4, api_token=?5,
                     admin_path=?6, username=?7, password=?8, status=?9, ov=?10,
-                    server_id=?11, proxy_id=?12, common_use=?13, area=?14, current_disk=?15
-                 WHERE panel_id=?16",
+                    server_id=?11, proxy_id=?12, common_use=?13, area=?14,
+                    current_disk=?15, end_time=?16, renew_price=?17
+                 WHERE panel_id=?18",
                 params![
                     panel.group_id,
                     panel.title,
@@ -473,6 +482,8 @@ impl BtDatabase {
                     panel.common_use,
                     panel.area,
                     panel.current_disk,
+                    panel.end_time,
+                    panel.renew_price,
                     panel.panel_id
                 ],
             )?;
@@ -487,8 +498,8 @@ impl BtDatabase {
                 "INSERT INTO panel_info (
                     group_id, title, url, auth_type, api_token, admin_path,
                     username, password, addtime, status, ov, server_id,
-                    proxy_id, common_use, area, current_disk
-                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+                    proxy_id, common_use, area, current_disk, end_time, renew_price
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
                 params![
                     panel.group_id,
                     panel.title,
@@ -506,6 +517,8 @@ impl BtDatabase {
                     panel.common_use,
                     panel.area,
                     panel.current_disk,
+                    panel.end_time,
+                    panel.renew_price,
                 ],
             )?;
             Ok(conn.last_insert_rowid())
@@ -621,6 +634,8 @@ impl BtDatabase {
             common_use: r.get(14).unwrap_or_default(),
             area: r.get(15).unwrap_or_default(),
             current_disk: r.get(16).unwrap_or_default(),
+            end_time: r.get(17).unwrap_or_default(),
+            renew_price: r.get(18).unwrap_or_default(),
         }
     }
 
@@ -839,7 +854,8 @@ impl BtDatabase {
         let mut sql = String::from(
             "SELECT ssh_id, group_id, title, host, port, auth_type, username, password,
                     private_key, key_passphrase, addtime, status, proxy_id, common_use,
-                    is_recording, os_type, os_name, mstsc_options, area, sort
+                    is_recording, os_type, os_name, mstsc_options, area, sort,
+                    end_time, renew_price
              FROM ssh_info WHERE 1=1",
         );
         let mut conds: Vec<rusqlite::types::Value> = Vec::new();
@@ -872,7 +888,8 @@ impl BtDatabase {
         let mut stmt = conn.prepare(
             "SELECT ssh_id, group_id, title, host, port, auth_type, username, password,
                     private_key, key_passphrase, addtime, status, proxy_id, common_use,
-                    is_recording, os_type, os_name, mstsc_options, area, sort
+                    is_recording, os_type, os_name, mstsc_options, area, sort,
+                    end_time, renew_price
              FROM ssh_info WHERE ssh_id = ?1",
         )?;
         let res = stmt
@@ -897,8 +914,9 @@ impl BtDatabase {
                     group_id=?1, title=?2, host=?3, port=?4, auth_type=?5, username=?6,
                     password=?7, private_key=?8, key_passphrase=?9, status=?10,
                     proxy_id=?11, common_use=?12, is_recording=?13, os_type=?14,
-                    os_name=?15, mstsc_options=?16, area=?17, sort=?18
-                 WHERE ssh_id=?19",
+                    os_name=?15, mstsc_options=?16, area=?17, sort=?18,
+                    end_time=?19, renew_price=?20
+                 WHERE ssh_id=?21",
                 params![
                     host.group_id,
                     host.title,
@@ -918,6 +936,8 @@ impl BtDatabase {
                     host.mstsc_options,
                     host.area,
                     host.sort,
+                    host.end_time,
+                    host.renew_price,
                     host.ssh_id
                 ],
             )?;
@@ -932,8 +952,9 @@ impl BtDatabase {
                 "INSERT INTO ssh_info (
                     group_id, title, host, port, auth_type, username, password,
                     private_key, key_passphrase, addtime, status, proxy_id, common_use,
-                    is_recording, os_type, os_name, mstsc_options, area, sort
-                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
+                    is_recording, os_type, os_name, mstsc_options, area, sort,
+                    end_time, renew_price
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)",
                 params![
                     host.group_id,
                     host.title,
@@ -953,7 +974,9 @@ impl BtDatabase {
                     host.os_name,
                     host.mstsc_options,
                     host.area,
-                    host.sort
+                    host.sort,
+                    host.end_time,
+                    host.renew_price,
                 ],
             )?;
             Ok(conn.last_insert_rowid())
@@ -994,6 +1017,8 @@ impl BtDatabase {
             mstsc_options: r.get(17).unwrap_or_else(|_| "{}".into()),
             area: r.get(18).unwrap_or_default(),
             sort: r.get(19).unwrap_or_default(),
+            end_time: r.get(20).unwrap_or_default(),
+            renew_price: r.get(21).unwrap_or_default(),
         }
     }
 
@@ -1870,5 +1895,43 @@ mod tests {
         let re_ssh_plain = default_import_export_decrypt(&re_ssh).unwrap();
         assert!(re_ssh_plain.contains(r#""auth_type":0"#));
         assert!(re_ssh_plain.contains(r#""is_recording":1"#));
+    }
+
+    #[test]
+    fn persists_expiration_and_renew_price_with_backup_roundtrip() {
+        let db = BtDatabase::open_in_memory().unwrap();
+        let pid = db
+            .upsert_panel(&PanelInfo {
+                title: "Expiring Panel".into(),
+                url: "https://192.0.2.30:8888".into(),
+                end_time: 1800000000,
+                renew_price: "¥99/年".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let sid = db
+            .upsert_ssh_host(&SshHostInfo {
+                title: "Expiring Host".into(),
+                host: "198.51.100.30".into(),
+                end_time: 1800000000,
+                renew_price: "$5/mo".into(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let p = db.get_panel(pid).unwrap().unwrap();
+        assert_eq!(p.end_time, 1800000000);
+        assert_eq!(p.renew_price, "¥99/年");
+        let s = db.get_ssh_host(sid).unwrap().unwrap();
+        assert_eq!(s.end_time, 1800000000);
+        assert_eq!(s.renew_price, "$5/mo");
+
+        let db2 = BtDatabase::open_in_memory().unwrap();
+        assert_eq!(db2.import_panels_backup(&db.export_panels_encrypted().unwrap()).unwrap(), 1);
+        assert_eq!(db2.import_ssh_backup(&db.export_ssh_encrypted().unwrap()).unwrap(), 1);
+        assert_eq!(db2.list_panels(None, None).unwrap()[0].end_time, 1800000000);
+        assert_eq!(db2.list_panels(None, None).unwrap()[0].renew_price, "¥99/年");
+        assert_eq!(db2.list_ssh_hosts(None, None).unwrap()[0].end_time, 1800000000);
+        assert_eq!(db2.list_ssh_hosts(None, None).unwrap()[0].renew_price, "$5/mo");
     }
 }

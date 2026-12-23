@@ -11,11 +11,13 @@ pub mod db;
 pub mod error;
 pub mod extension;
 pub mod i18n;
+pub mod ide;
 pub mod models;
 pub mod panel;
 pub mod proxy;
 pub mod rdp;
 pub mod ssh;
+pub mod theme;
 pub mod updater;
 
 use std::path::PathBuf;
@@ -32,11 +34,23 @@ pub use extension::{
     OutputFilter, SessionMetadata, SessionTransport, TransportKind, WorkspaceEvent,
 };
 pub use i18n::{BUILTIN_LANGUAGES, I18nCatalog, LanguageInfo};
+pub use ide::{
+    IdeSearchMatch, IdeSearchQuery, LineEnding, MAX_EDITABLE_FILE_SIZE, ProjectFileIndex,
+    SUPPORTED_FILE_ENCODINGS, SearchPaths, TextFileFormat, decode_text_bytes,
+    detect_remote_git_branch, detect_remote_git_status, encode_text_bytes,
+    index_remote_project_files, search_remote_project, shell_quote_posix,
+};
 pub use models::*;
 pub use panel::PanelClient;
 pub use proxy::{Socks5RelayServer, Socks5RoutingTable, connect_via_proxy, test_proxy_connectivity};
 pub use rdp::{RdpOptions, generate_rdp_file_content, launch_rdp, parse_mstsc_options};
 pub use ssh::{HostMonitor, SftpClient, SshClient, SshShellTransport};
+pub use theme::{
+    AppearanceMode, BUILT_IN_THEMES, BuiltInTheme, CornerStyle, CustomThemeDef, OxideTerminalTheme,
+    OxideThemeTokens, OxideUiColors, UiDensityProfile, UiMotionProfile, builtin_theme_by_id,
+    color_contrast_ratio, color_relative_luminance, derive_ui_colors_from_terminal, format_hex_rgb,
+    is_theme_light, parse_hex_rgb, resolve_builtin_ui, theme_display_name,
+};
 pub use updater::{UpdateCheckResult, check_for_updates, is_newer_version};
 
 /// Resolves the default application data directory (`data.db`, recordings, downloads).

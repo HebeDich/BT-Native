@@ -1,11 +1,12 @@
-//! Terminal color palettes aligned with OxideTerm's "Quiet Precision Instrument" polarity rules.
+//! Terminal color palettes powered by OxideTerm's 33 built-in & custom theme definitions.
 
 use alacritty_terminal::vte::ansi::{Color as AnsiColor, NamedColor};
-use gpui_kit::{Hsla, rgb};
+use bt_core::{OxideTerminalTheme, builtin_theme_by_id};
+use gpui_kit::{Hsla, rgb, rgba};
 
 #[derive(Debug, Clone)]
 pub struct TerminalPalette {
-    pub name: &'static str,
+    pub name: String,
     pub background: Hsla,
     pub foreground: Hsla,
     pub cursor: Hsla,
@@ -14,60 +15,28 @@ pub struct TerminalPalette {
 }
 
 impl TerminalPalette {
-    pub fn oxide_dark() -> Self {
+    pub fn from_oxide_theme(name: impl Into<String>, theme: &OxideTerminalTheme) -> Self {
         Self {
-            name: "Oxide Dark",
-            background: rgb(0x111317).into(),
-            foreground: rgb(0xe4e7ec).into(),
-            cursor: rgb(0x3b82f6).into(),
-            selection_bg: gpui_kit::rgba(0x3b82f655).into(),
-            ansi: [
-                0x1b1f27, // Black
-                0xf87171, // Red
-                0x4ade80, // Green
-                0xfbbf24, // Yellow
-                0x60a5fa, // Blue
-                0xc084fc, // Magenta
-                0x22d3ee, // Cyan
-                0xd4d4d8, // White
-                0x52525b, // Bright Black
-                0xfca5a5, // Bright Red
-                0x86efac, // Bright Green
-                0xfde68a, // Bright Yellow
-                0x93c5fd, // Bright Blue
-                0xd8b4fe, // Bright Magenta
-                0x67e8f9, // Bright Cyan
-                0xfafafa, // Bright White
-            ],
+            name: name.into(),
+            background: rgb(theme.background).into(),
+            foreground: rgb(theme.foreground).into(),
+            cursor: rgb(theme.cursor).into(),
+            selection_bg: rgba(theme.selection_bg_rgba).into(),
+            ansi: theme.ansi_16(),
         }
     }
 
+    pub fn from_theme_id(id: &str) -> Self {
+        let bt = builtin_theme_by_id(id);
+        Self::from_oxide_theme(bt.display_name, &bt.terminal)
+    }
+
+    pub fn oxide_dark() -> Self {
+        Self::from_theme_id("default")
+    }
+
     pub fn paper_light() -> Self {
-        Self {
-            name: "Paper Oxide",
-            background: rgb(0xf8f9fb).into(),
-            foreground: rgb(0x1f2328).into(),
-            cursor: rgb(0x0969da).into(),
-            selection_bg: gpui_kit::rgba(0x0969da33).into(),
-            ansi: [
-                0x24292f, // Black
-                0xcf222e, // Red
-                0x116329, // Green
-                0x9a6700, // Yellow
-                0x0969da, // Blue
-                0x8250df, // Magenta
-                0x1b7c83, // Cyan
-                0x6e7781, // White
-                0x57606a, // Bright Black
-                0xa40e26, // Bright Red
-                0x1a7f37, // Bright Green
-                0xbf8700, // Bright Yellow
-                0x218bff, // Bright Blue
-                0xa475f9, // Bright Magenta
-                0x3192aa, // Bright Cyan
-                0x8c959f, // Bright White
-            ],
-        }
+        Self::from_theme_id("code-light")
     }
 
     pub fn resolve(&self, color: AnsiColor) -> Hsla {

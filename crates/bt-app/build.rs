@@ -100,11 +100,15 @@ fn embed_windows_icon_and_version() {
 
     let rc_path = PathBuf::from(&out_dir).join("bt_app_res.rc");
     let res_obj = PathBuf::from(&out_dir).join("bt_app_res.o");
+    let pkg_ver = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.1.0".into());
+    let major = std::env::var("CARGO_PKG_VERSION_MAJOR").unwrap_or_else(|_| "0".into());
+    let minor = std::env::var("CARGO_PKG_VERSION_MINOR").unwrap_or_else(|_| "1".into());
+    let patch = std::env::var("CARGO_PKG_VERSION_PATCH").unwrap_or_else(|_| "0".into());
     let rc_content = format!(
         r#"1 ICON "{clean_icon}"
 1 VERSIONINFO
-FILEVERSION 0,1,0,0
-PRODUCTVERSION 0,1,0,0
+FILEVERSION {major},{minor},{patch},0
+PRODUCTVERSION {major},{minor},{patch},0
 BEGIN
     BLOCK "StringFileInfo"
     BEGIN
@@ -112,11 +116,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "BT-Native Project"
             VALUE "FileDescription", "BT-Native Multi-Server SSH, SFTP & Panel Workbench"
-            VALUE "FileVersion", "0.1.0"
+            VALUE "FileVersion", "{pkg_ver}"
             VALUE "InternalName", "bt-app"
             VALUE "OriginalFilename", "bt-app.exe"
             VALUE "ProductName", "BT-Native"
-            VALUE "ProductVersion", "0.1.0"
+            VALUE "ProductVersion", "{pkg_ver}"
         END
     END
     BLOCK "VarFileInfo"

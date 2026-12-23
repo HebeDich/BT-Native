@@ -1,35 +1,43 @@
-//! Native GPU-accelerated GPUI `TerminalView` backed by `alacritty_terminal`,
-//! engineered with OxideTerm "Quiet Precision Instrument" architecture:
-//! - Guaranteed installed true monospace font probe (`Cascadia Mono` / `Consolas`) + CJK fallback cascade
-//! - 100% cell-locked glyph & ASCII run rendering (zero proportional drift, zero space/CJK column shift)
-//! - Hardware vector box-drawing & block elements (`U+2500..=U+259F`) for crisp `htop`/`btop`/`tmux` borders
-//! - Focus-aware cursor (inverse-text block when focused, hollow outline when unfocused)
-//! - Full `EntityInputHandler` OS IME composition (Chinese/CJK input + inline preedit + cursor popup anchor)
-//! - Multi-click selection (char / semantic word / full line), scrollback search highlight & GPU scrollbar
+//! Native GPU-accelerated GPUI `TerminalView` powered by `alacritty_terminal` & OxideTerm engine:
+//! - All 33 built-in OxideTerm palettes + custom themes
+//! - Configurable Font Family, CJK Fallback, Weight, Size, Line Height, Letter Spacing, Padding
+//! - Block / Underline / Beam cursor with 530ms blink & focus-aware hollow outline
+//! - Hardware vector Box Drawing & Block Elements (`U+2500..=U+259F`)
+//! - Shell Integration Command Marks gutter (`OSC 133`/`633`) with collapsible output blocks
+//! - Live Semantic Output Highlighting (ERROR/WARN/OK/IPv4 + custom regex rules)
+//! - Automated Terminal Triggers engine (regex/literal + capture interpolation + cooldowns)
+//! - Clickable URLs (`http://`/`https://`) with hover underline & configurable modifier click
+//! - Visual BEL pulse, optional Optical Bloom & CRT scanlines
+//! - Paste Protection (Edit Before Paste), Clipboard Image Paste, Right-Click Modes & Broadcast Sync
 
 use std::ops::Range;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use alacritty_terminal::vte::ansi::{Color as AnsiColor, CursorShape, NamedColor};
-use bt_core::{EventBus, SessionTransport};
+use bt_core::{
+    AppSettings, EventBus, SessionTransport, TerminalBackspaceSeq, TerminalBellStyle,
+    TerminalCursorStyle, TerminalDeleteSeq, TerminalRightClickAction,
+};
 use gpui_kit::{
-    App, Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, EventEmitter,
-    FocusHandle, Focusable, Font, FontFallbacks, FontFeatures, FontStyle, FontWeight, Hsla,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollDelta, ScrollEvent, SharedString,
-    StrikethroughStyle, Styled, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, canvas,
-    div, fill, font, point, px, rgb, size,
+    App, Bounds, ClipboardEntry, ClipboardItem, Context, ElementInputHandler, EntityInputHandler,
+    EventEmitter, FocusHandle, Focusable, Font, FontFallbacks, FontFeatures, FontStyle, FontWeight,
+    Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollDelta, ScrollEvent,
+    SharedString, StrikethroughStyle, Styled, TextAlign, TextRun, UTF16Selection, UnderlineStyle,
+    Window, canvas, div, fill, font, point, px, rgb, size,
 };
 use parking_lot::Mutex;
 use tokio::runtime::Handle as TokioHandle;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-use crate::emulator::{RenderCell, TerminalEmulator, encode_special_keystroke};
+use crate::emulator::{RenderCell, TerminalEmulator, encode_special_keystroke_with_options};
+use crate::highlight::{DetectedUrl, OutputHighlighter};
 use crate::palette::TerminalPalette;
 use crate::recorder::CastRecording;
 use crate::transfer::{TransferDetector, TransferTrigger, ZMODEM_CANCEL_SEQ};
+use crate::triggers::{FiredTrigger, TriggerEngine};
 
 const MISSING_FONT_PROBE: &str = "__bt_missing_mono_font_probe__";
 
@@ -45,16 +53,28 @@ const MONO_FONT_CANDIDATES: &[&str] = &[
 /// or `ZMODEM` (`rz`/`sz`) in-terminal file transfer.
 pub struct TransferEvent {
     pub trigger: TransferTrigger,
-    /// For `trzsz` transfers, holds the hijacked server-output channel for `#CFG`/`#DATA`/`#SUCC` frames.
     pub rx: Arc<Mutex<Option<mpsc::UnboundedReceiver<Vec<u8>>>>>,
 }
 
-/// UI actions emitted from keyboard shortcuts inside [`TerminalView`] to the host workspace.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Rich UI & OxideTerm actions emitted from [`TerminalView`] to the host workspace.
+#[derive(Debug, Clone)]
 pub enum TerminalActionEvent {
     ToggleSearch,
     FontZoomDelta(i32),
     FontZoomReset,
+    Focused,
+    NewOutput,
+    BellRang,
+    BroadcastInput(Vec<u8>),
+    RequestEditBeforePaste(String),
+    RequestImagePaste(Vec<u8>),
+    RequestContextMenu {
+        x: f32,
+        y: f32,
+        hovered_url: Option<String>,
+        has_selection: bool,
+    },
+    TriggerFired(FiredTrigger),
 }
 
 #[derive(Clone)]
@@ -63,8 +83,11 @@ struct CellMetrics {
     cell_h: f32,
     origin_x: f32,
     origin_y: f32,
+    gutter_w: f32,
     cursor_col: usize,
     cursor_row: usize,
+    row_urls: Vec<Vec<DetectedUrl>>,
+    row_fold_block_ids: Vec<Option<u64>>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -76,20 +99,93 @@ struct RunStyle {
     strikeout: bool,
 }
 
+#[derive(Clone)]
+pub struct TerminalViewOptions {
+    pub palette: TerminalPalette,
+    pub font_family: SharedString,
+    pub cjk_font_family: SharedString,
+    pub font_weight: u16,
+    pub font_size: f32,
+    pub line_height: f32,
+    pub letter_spacing: f32,
+    pub padding_x: f32,
+    pub padding_y: f32,
+    pub cursor_style: TerminalCursorStyle,
+    pub cursor_blink: bool,
+    pub bell_style: TerminalBellStyle,
+    pub optical_bloom: bool,
+    pub crt_effect: bool,
+    pub command_marks: bool,
+    pub command_folding: bool,
+    pub paste_protection: bool,
+    pub smart_copy: bool,
+    pub copy_on_select: bool,
+    pub middle_click_paste: bool,
+    pub right_click_action: TerminalRightClickAction,
+    pub link_require_modifier: bool,
+    pub backspace_seq: TerminalBackspaceSeq,
+    pub delete_seq: TerminalDeleteSeq,
+    pub semantic_highlight: bool,
+}
+
+impl TerminalViewOptions {
+    pub fn from_settings(settings: &AppSettings) -> Self {
+        let tokens = settings.resolve_theme_tokens();
+        let theme_name = bt_core::theme_display_name(
+            settings.active_terminal_theme_id(),
+            &settings.custom_themes,
+        );
+        Self {
+            palette: TerminalPalette::from_oxide_theme(theme_name, &tokens.terminal),
+            font_family: settings.terminal_font_family.clone().into(),
+            cjk_font_family: settings.terminal_cjk_font_family.clone().into(),
+            font_weight: settings.terminal_font_weight.clamp(300, 700),
+            font_size: settings.terminal_font_size.clamp(10.0, 28.0),
+            line_height: settings.terminal_line_height.clamp(1.0, 2.0),
+            letter_spacing: settings.terminal_letter_spacing.clamp(-1.0, 4.0),
+            padding_x: settings.terminal_padding_x.clamp(0.0, 32.0),
+            padding_y: settings.terminal_padding_y.clamp(0.0, 32.0),
+            cursor_style: settings.terminal_cursor_style,
+            cursor_blink: settings.terminal_cursor_blink,
+            bell_style: settings.terminal_bell_style,
+            optical_bloom: settings.terminal_optical_bloom,
+            crt_effect: settings.terminal_crt_effect,
+            command_marks: settings.terminal_command_marks,
+            command_folding: settings.terminal_command_folding,
+            paste_protection: settings.terminal_paste_protection,
+            smart_copy: settings.terminal_smart_copy,
+            copy_on_select: settings.terminal_copy_on_select,
+            middle_click_paste: settings.terminal_middle_click_paste,
+            right_click_action: settings.terminal_right_click_action,
+            link_require_modifier: settings.terminal_link_require_modifier,
+            backspace_seq: settings.terminal_backspace_seq,
+            delete_seq: settings.terminal_delete_seq,
+            semantic_highlight: settings.terminal_semantic_highlight,
+        }
+    }
+}
+
 pub struct TerminalView {
     focus_handle: FocusHandle,
     emulator: Arc<TerminalEmulator>,
     transport: Option<Arc<dyn SessionTransport>>,
     tokio_handle: TokioHandle,
-    palette: TerminalPalette,
-    requested_font_family: SharedString,
+    opts: TerminalViewOptions,
     resolved_font_family: Option<SharedString>,
-    font_size: f32,
+    highlighter: Arc<OutputHighlighter>,
+    trigger_engine: Arc<Mutex<TriggerEngine>>,
+    pending_triggers: Arc<Mutex<Vec<FiredTrigger>>>,
     metrics: Arc<Mutex<CellMetrics>>,
     selecting: bool,
+    hovered_url: Option<(usize, usize, usize, String)>,
     ime_marked_text: String,
     status_label: SharedString,
+    broadcast_enabled: bool,
+    cursor_blink_on: bool,
+    last_input_at: Instant,
+    visual_bell_until: Option<Instant>,
     dirty_flag: Arc<std::sync::atomic::AtomicBool>,
+    output_notified: Arc<std::sync::atomic::AtomicBool>,
     transfer_sink: Arc<Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>>,
     pending_transfer: Arc<Mutex<Option<TransferEvent>>>,
 }
@@ -106,35 +202,56 @@ impl TerminalView {
         font_size: f32,
         cx: &mut Context<Self>,
     ) -> Self {
+        let mut settings = AppSettings::default();
+        settings.dark_mode = dark_mode;
+        settings.terminal_font_family = font_family.into().to_string();
+        settings.terminal_font_size = font_size;
+        Self::new_with_settings(tokio_handle, event_bus, &settings, cx)
+    }
+
+    pub fn new_with_settings(
+        tokio_handle: TokioHandle,
+        event_bus: EventBus,
+        settings: &AppSettings,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let session_id = Uuid::new_v4();
         let (reply_tx, mut reply_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let emulator = Arc::new(TerminalEmulator::new(
+        let emulator = Arc::new(TerminalEmulator::new_with_scrollback(
             session_id,
             100,
             30,
+            settings.terminal_scrollback,
             event_bus,
             Some(reply_tx),
         ));
         let dirty_flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let output_notified = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let transfer_sink: Arc<Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>> =
             Arc::new(Mutex::new(None));
         let pending_transfer: Arc<Mutex<Option<TransferEvent>>> = Arc::new(Mutex::new(None));
+        let pending_triggers: Arc<Mutex<Vec<FiredTrigger>>> = Arc::new(Mutex::new(Vec::new()));
 
-        let requested: SharedString = font_family.into();
-        let resolved = Some(resolve_installed_mono_font(&requested, cx));
+        let opts = TerminalViewOptions::from_settings(settings);
+        let resolved = Some(resolve_installed_mono_font(&opts.font_family, cx));
+        let highlighter = Arc::new(OutputHighlighter::new(&settings.terminal_highlight_rules));
+        let trigger_engine = Arc::new(Mutex::new(TriggerEngine::new(&settings.terminal_triggers)));
 
         // Forward terminal DA1/DSR query responses (`TermEvent::PtyWrite`) back to transport
         cx.spawn(async move |this, cx| {
-            while let Ok(reply_bytes) = reply_rx.try_recv() {
-                let _ = this.update(cx, |v, _| v.send_bytes(reply_bytes));
-            }
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(50))
+                    .timer(Duration::from_millis(40))
                     .await;
                 let mut batch = Vec::new();
                 while let Ok(b) = reply_rx.try_recv() {
                     batch.push(b);
+                }
+                if batch.is_empty() {
+                    if this.upgrade().is_none() {
+                        break;
+                    }
+                    continue;
                 }
                 let alive = this.update(cx, |v, _| {
                     for b in batch {
@@ -148,23 +265,51 @@ impl TerminalView {
         })
         .detach();
 
-        // Lightweight 60Hz dirty-check poller that only notifies GPUI when new terminal bytes
-        // or in-terminal transfer triggers arrived.
+        // 60Hz dirty-check, bell & trigger poller
         let dirty_poll = dirty_flag.clone();
+        let out_poll = output_notified.clone();
         let pending_poll = pending_transfer.clone();
+        let trig_poll = pending_triggers.clone();
+        let emu_poll = emulator.clone();
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(16))
                     .await;
                 let maybe_ev = pending_poll.lock().take();
+                let fired = {
+                    let mut guard = trig_poll.lock();
+                    if guard.is_empty() {
+                        Vec::new()
+                    } else {
+                        std::mem::take(&mut *guard)
+                    }
+                };
                 let is_dirty = dirty_poll.swap(false, std::sync::atomic::Ordering::AcqRel);
-                if is_dirty || maybe_ev.is_some() {
-                    let res = this.update(cx, |_view, cx| {
+                let has_new_out = out_poll.swap(false, std::sync::atomic::Ordering::AcqRel);
+                let bell_rang = emu_poll.take_bell_rang();
+
+                if is_dirty || maybe_ev.is_some() || !fired.is_empty() || bell_rang || has_new_out {
+                    let res = this.update(cx, |view, cx| {
                         if let Some(ev) = maybe_ev {
                             cx.emit(ev);
                         }
-                        if is_dirty {
+                        for trig in fired {
+                            cx.emit(TerminalActionEvent::TriggerFired(trig));
+                        }
+                        if bell_rang {
+                            if view.opts.bell_style == TerminalBellStyle::Visual {
+                                view.visual_bell_until =
+                                    Some(Instant::now() + Duration::from_millis(180));
+                            }
+                            if view.opts.bell_style != TerminalBellStyle::None {
+                                cx.emit(TerminalActionEvent::BellRang);
+                            }
+                        }
+                        if has_new_out {
+                            cx.emit(TerminalActionEvent::NewOutput);
+                        }
+                        if is_dirty || bell_rang {
                             cx.notify();
                         }
                     });
@@ -176,37 +321,104 @@ impl TerminalView {
         })
         .detach();
 
+        // 530ms cursor blink & bell decay timer
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(530))
+                    .await;
+                let res = this.update(cx, |view, cx| {
+                    let mut changed = false;
+                    if let Some(until) = view.visual_bell_until {
+                        if Instant::now() >= until {
+                            view.visual_bell_until = None;
+                            changed = true;
+                        }
+                    }
+                    if view.opts.cursor_blink {
+                        if view.last_input_at.elapsed() >= Duration::from_millis(450) {
+                            view.cursor_blink_on = !view.cursor_blink_on;
+                            changed = true;
+                        } else if !view.cursor_blink_on {
+                            view.cursor_blink_on = true;
+                            changed = true;
+                        }
+                    } else if !view.cursor_blink_on {
+                        view.cursor_blink_on = true;
+                        changed = true;
+                    }
+                    if changed {
+                        cx.notify();
+                    }
+                });
+                if res.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
         Self {
             focus_handle: cx.focus_handle(),
             emulator,
             transport: None,
             tokio_handle,
-            palette: if dark_mode {
-                TerminalPalette::oxide_dark()
-            } else {
-                TerminalPalette::paper_light()
-            },
-            requested_font_family: requested,
+            opts,
             resolved_font_family: resolved,
-            font_size: font_size.clamp(10.0, 28.0),
+            highlighter,
+            trigger_engine,
+            pending_triggers,
             metrics: Arc::new(Mutex::new(CellMetrics {
                 cell_w: 8.0,
                 cell_h: 20.0,
                 origin_x: 0.0,
                 origin_y: 0.0,
+                gutter_w: 0.0,
                 cursor_col: 0,
                 cursor_row: 0,
+                row_urls: Vec::new(),
+                row_fold_block_ids: Vec::new(),
             })),
             selecting: false,
+            hovered_url: None,
             ime_marked_text: String::new(),
             status_label: "Disconnected".into(),
+            broadcast_enabled: false,
+            cursor_blink_on: true,
+            last_input_at: Instant::now(),
+            visual_bell_until: None,
             dirty_flag,
+            output_notified,
             transfer_sink,
             pending_transfer,
         }
     }
 
-    /// Releases the `trzsz` protocol hijack so normal terminal output resumes.
+    /// Applies all OxideTerm appearance & terminal settings dynamically without disconnecting.
+    pub fn apply_settings(&mut self, settings: &AppSettings, cx: &mut Context<Self>) {
+        let new_opts = TerminalViewOptions::from_settings(settings);
+        self.resolved_font_family = Some(resolve_installed_mono_font(&new_opts.font_family, cx));
+        self.opts = new_opts;
+        self.highlighter = Arc::new(OutputHighlighter::new(&settings.terminal_highlight_rules));
+        self.trigger_engine
+            .lock()
+            .update_rules(&settings.terminal_triggers);
+        cx.notify();
+    }
+
+    pub fn set_broadcast_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.broadcast_enabled = enabled;
+        cx.notify();
+    }
+
+    pub fn set_trigger_muted(&self, rule_id: &str, muted: bool) {
+        self.trigger_engine.lock().set_muted(rule_id, muted);
+    }
+
+    pub fn is_trigger_muted(&self, rule_id: &str) -> bool {
+        self.trigger_engine.lock().is_muted(rule_id)
+    }
+
     pub fn finish_transfer(&self) {
         *self.transfer_sink.lock() = None;
     }
@@ -222,11 +434,11 @@ impl TerminalView {
     pub fn resolved_font_family(&self) -> SharedString {
         self.resolved_font_family
             .clone()
-            .unwrap_or_else(|| self.requested_font_family.clone())
+            .unwrap_or_else(|| self.opts.font_family.clone())
     }
 
     pub fn font_size(&self) -> f32 {
-        self.font_size
+        self.opts.font_size
     }
 
     pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -234,11 +446,16 @@ impl TerminalView {
     }
 
     pub fn set_dark_mode(&mut self, dark: bool, cx: &mut Context<Self>) {
-        self.palette = if dark {
+        self.opts.palette = if dark {
             TerminalPalette::oxide_dark()
         } else {
             TerminalPalette::paper_light()
         };
+        cx.notify();
+    }
+
+    pub fn set_palette(&mut self, palette: TerminalPalette, cx: &mut Context<Self>) {
+        self.opts.palette = palette;
         cx.notify();
     }
 
@@ -250,8 +467,8 @@ impl TerminalView {
     ) {
         let req: SharedString = family.into();
         self.resolved_font_family = Some(resolve_installed_mono_font(&req, cx));
-        self.requested_font_family = req;
-        self.font_size = size_px.clamp(10.0, 28.0);
+        self.opts.font_family = req;
+        self.opts.font_size = size_px.clamp(10.0, 28.0);
         cx.notify();
     }
 
@@ -259,7 +476,6 @@ impl TerminalView {
         self.status_label.clone()
     }
 
-    /// Writes local informational text directly into the terminal screen (e.g. connect banner).
     pub fn write_local_banner(&mut self, text: &str, cx: &mut Context<Self>) {
         self.emulator.feed_bytes(text.as_bytes());
         self.dirty_flag
@@ -267,15 +483,17 @@ impl TerminalView {
         cx.notify();
     }
 
-    /// Attaches any `SessionTransport` (SSH, Local PTY, Docker, Mosh...) and starts pumping output.
     pub fn attach_transport(&mut self, transport: Arc<dyn SessionTransport>, cx: &mut Context<Self>) {
         let label = format!("Connected: {}", transport.metadata().host_label);
         self.status_label = label.into();
         let mut rx = transport.subscribe_output();
         let emu = self.emulator.clone();
         let dirty = self.dirty_flag.clone();
+        let out_flag = self.output_notified.clone();
         let sink = self.transfer_sink.clone();
         let pending = self.pending_transfer.clone();
+        let triggers = self.trigger_engine.clone();
+        let pending_trigs = self.pending_triggers.clone();
         let sz = emu.grid_size();
         let t_resize = transport.clone();
 
@@ -318,6 +536,11 @@ impl TerminalView {
                 }
 
                 emu.feed_bytes(&chunk);
+                let fired = triggers.lock().feed(&chunk);
+                if !fired.is_empty() {
+                    pending_trigs.lock().extend(fired);
+                }
+                out_flag.store(true, std::sync::atomic::Ordering::Release);
                 dirty.store(true, std::sync::atomic::Ordering::Release);
             }
             emu.feed_bytes(b"\r\n\x1b[33m[Session closed]\x1b[0m\r\n");
@@ -328,7 +551,6 @@ impl TerminalView {
         cx.notify();
     }
 
-    /// Sends raw bytes to the attached transport (used by keyboard input & quick-command snippets).
     pub fn send_bytes(&self, bytes: Vec<u8>) {
         if let Some(ref t) = self.transport {
             let t = t.clone();
@@ -336,6 +558,15 @@ impl TerminalView {
                 let _ = t.write_input(&bytes).await;
             });
         }
+    }
+
+    fn send_user_input(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        self.last_input_at = Instant::now();
+        self.cursor_blink_on = true;
+        if self.broadcast_enabled {
+            cx.emit(TerminalActionEvent::BroadcastInput(bytes.clone()));
+        }
+        self.send_bytes(bytes);
     }
 
     /// Sends pasted text respecting `BRACKETED_PASTE` (`\x1b[200~...\x1b[201~`).
@@ -351,13 +582,38 @@ impl TerminalView {
             wrapped.extend_from_slice(b"\x1b[201~");
             self.send_bytes(wrapped);
         } else {
-            // Normalize CRLF -> CR when pasting directly into raw shell
-            let normalized = text.replace("\r\n", "\r");
+            let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
             self.send_bytes(normalized.into_bytes());
         }
     }
 
-    /// Plays back a recorded asciicast session inside this GPU terminal view.
+    fn handle_paste_request(&mut self, cx: &mut Context<Self>) {
+        let Some(item) = cx.read_from_clipboard() else {
+            return;
+        };
+        if let Some(text) = item.text() {
+            if text.is_empty() {
+                return;
+            }
+            if self.opts.paste_protection && (text.contains('\n') || text.contains('\r')) {
+                cx.emit(TerminalActionEvent::RequestEditBeforePaste(text));
+            } else {
+                self.send_paste_text(&text);
+            }
+            return;
+        }
+        // OxideTerm feature: Paste clipboard screenshot image to SSH via SFTP
+        for entry in item.entries() {
+            if let ClipboardEntry::Image(img) = entry {
+                let bytes = img.bytes().to_vec();
+                if !bytes.is_empty() {
+                    cx.emit(TerminalActionEvent::RequestImagePaste(bytes));
+                    return;
+                }
+            }
+        }
+    }
+
     pub fn play_recording(&mut self, recording: CastRecording, speed: f64, cx: &mut Context<Self>) {
         self.status_label = format!(
             "Replay ({:.1}s, {} frames)",
@@ -389,13 +645,26 @@ impl TerminalView {
         cx.notify();
     }
 
-    fn pixel_to_cell(&self, pos: Point<Pixels>) -> (usize, usize) {
+    fn pixel_to_cell(&self, pos: Point<Pixels>) -> (usize, usize, bool) {
         let m = self.metrics.lock();
-        let x = (f32::from(pos.x) - m.origin_x).max(0.0);
+        let px_x = f32::from(pos.x);
+        let in_gutter = m.gutter_w > 0.0 && px_x >= (m.origin_x - m.gutter_w) && px_x < m.origin_x;
+        let x = (px_x - m.origin_x).max(0.0);
         let y = (f32::from(pos.y) - m.origin_y).max(0.0);
         let col = (x / m.cell_w.max(1.0)).floor() as usize;
         let row = (y / m.cell_h.max(1.0)).floor() as usize;
-        (col, row)
+        (col, row, in_gutter)
+    }
+
+    fn url_at_cell(&self, col: usize, row: usize) -> Option<(usize, usize, String)> {
+        let m = self.metrics.lock();
+        let row_urls = m.row_urls.get(row)?;
+        for u in row_urls {
+            if col >= u.start_col && col < u.end_col {
+                return Some((u.start_col, u.end_col, u.url.clone()));
+            }
+        }
+        None
     }
 
     fn handle_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
@@ -404,14 +673,12 @@ impl TerminalView {
         let key = ks.key.as_str();
         let ctrl_or_cmd = mods.control || mods.platform;
 
-        // Search inside terminal: Ctrl+Shift+F
         if ctrl_or_cmd && mods.shift && key.eq_ignore_ascii_case("f") {
             cx.stop_propagation();
             cx.emit(TerminalActionEvent::ToggleSearch);
             return;
         }
 
-        // Select All: Ctrl+Shift+A
         if ctrl_or_cmd && mods.shift && key.eq_ignore_ascii_case("a") {
             cx.stop_propagation();
             self.emulator.select_all();
@@ -419,7 +686,15 @@ impl TerminalView {
             return;
         }
 
-        // Font Zoom shortcuts: Ctrl+= / Ctrl++ / Ctrl+- / Ctrl+0
+        // Navigate command marks: Ctrl+Shift+Up / Ctrl+Shift+Down
+        if ctrl_or_cmd && mods.shift && (key == "up" || key == "down") {
+            cx.stop_propagation();
+            if self.emulator.navigate_command(key == "up") {
+                cx.notify();
+            }
+            return;
+        }
+
         if ctrl_or_cmd && !mods.alt {
             if key == "=" || key == "+" {
                 cx.stop_propagation();
@@ -438,7 +713,6 @@ impl TerminalView {
             }
         }
 
-        // Scrollback navigation: Shift+PageUp / Shift+PageDown / Shift+Home / Shift+End
         if mods.shift && !ctrl_or_cmd && !mods.alt {
             match key {
                 "pageup" => {
@@ -467,23 +741,24 @@ impl TerminalView {
                 }
                 "insert" => {
                     cx.stop_propagation();
-                    if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
-                        self.send_paste_text(&text);
-                    }
+                    self.handle_paste_request(cx);
                     return;
                 }
                 _ => {}
             }
         }
 
-        // Copy: Ctrl+Shift+C (or Ctrl+C when selection is non-empty)
+        // Copy: Ctrl+Shift+C (always) or Ctrl+C when smart_copy & selection active
         if ctrl_or_cmd && key.eq_ignore_ascii_case("c") {
-            if let Some(selected) = self.emulator.selection_text().filter(|s| !s.is_empty()) {
-                cx.stop_propagation();
-                cx.write_to_clipboard(ClipboardItem::new_string(selected));
-                self.emulator.clear_selection();
-                cx.notify();
-                return;
+            let has_sel = self.emulator.selection_text().filter(|s| !s.is_empty());
+            if let Some(selected) = has_sel {
+                if mods.shift || self.opts.smart_copy {
+                    cx.stop_propagation();
+                    cx.write_to_clipboard(ClipboardItem::new_string(selected));
+                    self.emulator.clear_selection();
+                    cx.notify();
+                    return;
+                }
             }
             if mods.shift {
                 cx.stop_propagation();
@@ -494,59 +769,133 @@ impl TerminalView {
         // Paste: Ctrl+Shift+V or Ctrl+V
         if ctrl_or_cmd && key.eq_ignore_ascii_case("v") {
             cx.stop_propagation();
-            if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
-                self.send_paste_text(&text);
-            }
+            self.handle_paste_request(cx);
             return;
         }
 
-        // Special VT keys & Ctrl/Alt combinations (printable chars without Ctrl/Alt go through EntityInputHandler / IME)
         let app_cursor = self.emulator.is_app_cursor_mode();
-        if let Some(seq) = encode_special_keystroke(
+        if let Some(seq) = encode_special_keystroke_with_options(
             key,
             ks.key_char.as_deref(),
             mods.control,
             mods.alt,
             mods.shift,
             app_cursor,
+            self.opts.backspace_seq,
+            self.opts.delete_seq,
         ) {
             cx.stop_propagation();
             self.emulator.clear_selection();
             self.emulator.scroll_to_bottom();
-            self.send_bytes(seq);
+            self.send_user_input(seq, cx);
         }
     }
 
     fn handle_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus_handle, cx);
+        cx.emit(TerminalActionEvent::Focused);
+        let (col, row, in_gutter) = self.pixel_to_cell(event.position);
+
         if event.button == MouseButton::Left {
-            let (col, row) = self.pixel_to_cell(event.position);
+            // Click in Command Marks gutter -> toggle fold on that command block
+            if in_gutter && self.opts.command_folding {
+                let maybe_block_id = self
+                    .metrics
+                    .lock()
+                    .row_fold_block_ids
+                    .get(row)
+                    .copied()
+                    .flatten();
+                if let Some(bid) = maybe_block_id {
+                    if self.emulator.toggle_fold_block(bid) {
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
+
+            // Clickable URL opening
+            let mod_ok = !self.opts.link_require_modifier
+                || event.modifiers.control
+                || event.modifiers.platform;
+            if mod_ok && event.click_count == 1 {
+                if let Some((_, _, url)) = self.url_at_cell(col, row) {
+                    let _ = open::that(&url);
+                    return;
+                }
+            }
+
             self.emulator
                 .start_selection_with_clicks(col, row, event.click_count);
             self.selecting = event.click_count <= 1;
             cx.notify();
+        } else if event.button == MouseButton::Middle {
+            if self.opts.middle_click_paste {
+                self.handle_paste_request(cx);
+            }
         } else if event.button == MouseButton::Right {
-            // Classic OxideTerm / SSH client right-click: copy active selection, otherwise paste
-            if let Some(sel) = self.emulator.selection_text().filter(|s| !s.is_empty()) {
-                cx.write_to_clipboard(ClipboardItem::new_string(sel));
-                self.emulator.clear_selection();
-                cx.notify();
-            } else if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
-                self.send_paste_text(&text);
+            let hovered_url = self.url_at_cell(col, row).map(|(_, _, u)| u);
+            let has_selection = self
+                .emulator
+                .selection_text()
+                .is_some_and(|s| !s.is_empty());
+
+            // Shift+RightClick ALWAYS opens OxideTerm context menu
+            if event.modifiers.shift
+                || self.opts.right_click_action == TerminalRightClickAction::ContextMenu
+            {
+                cx.emit(TerminalActionEvent::RequestContextMenu {
+                    x: f32::from(event.position.x),
+                    y: f32::from(event.position.y),
+                    hovered_url,
+                    has_selection,
+                });
+                return;
+            }
+
+            match self.opts.right_click_action {
+                TerminalRightClickAction::SmartCopyOrPaste => {
+                    if let Some(sel) = self.emulator.selection_text().filter(|s| !s.is_empty()) {
+                        cx.write_to_clipboard(ClipboardItem::new_string(sel));
+                        self.emulator.clear_selection();
+                        cx.notify();
+                    } else {
+                        self.handle_paste_request(cx);
+                    }
+                }
+                TerminalRightClickAction::AlwaysPaste => {
+                    self.handle_paste_request(cx);
+                }
+                TerminalRightClickAction::ContextMenu => {}
             }
         }
     }
 
     fn handle_mouse_move(&mut self, event: &MouseMoveEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let (col, row, _in_gutter) = self.pixel_to_cell(event.position);
         if self.selecting && event.pressed_button == Some(MouseButton::Left) {
-            let (col, row) = self.pixel_to_cell(event.position);
             self.emulator.update_selection(col, row);
+            cx.notify();
+            return;
+        }
+        let next_hover = self
+            .url_at_cell(col, row)
+            .map(|(sc, ec, url)| (row, sc, ec, url));
+        if next_hover != self.hovered_url {
+            self.hovered_url = next_hover;
             cx.notify();
         }
     }
 
-    fn handle_mouse_up(&mut self, _event: &MouseUpEvent, _window: &mut Window, _cx: &mut Context<Self>) {
-        self.selecting = false;
+    fn handle_mouse_up(&mut self, _event: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.selecting {
+            self.selecting = false;
+            if self.opts.copy_on_select {
+                if let Some(sel) = self.emulator.selection_text().filter(|s| !s.is_empty()) {
+                    cx.write_to_clipboard(ClipboardItem::new_string(sel));
+                }
+            }
+        }
     }
 
     fn handle_scroll(&mut self, event: &ScrollEvent, _window: &mut Window, cx: &mut Context<Self>) {
@@ -621,7 +970,7 @@ impl EntityInputHandler for TerminalView {
         if !text.is_empty() {
             self.emulator.clear_selection();
             self.emulator.scroll_to_bottom();
-            self.send_bytes(text.as_bytes().to_vec());
+            self.send_user_input(text.as_bytes().to_vec(), cx);
         }
         cx.notify();
     }
@@ -671,7 +1020,7 @@ impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.resolved_font_family.is_none() {
             self.resolved_font_family =
-                Some(resolve_installed_mono_font(&self.requested_font_family, cx));
+                Some(resolve_installed_mono_font(&self.opts.font_family, cx));
         }
 
         let entity = cx.entity();
@@ -681,465 +1030,526 @@ impl Render for TerminalView {
         let emu = self.emulator.clone();
         let transport = self.transport.clone();
         let tokio_handle = self.tokio_handle.clone();
-        let palette = self.palette.clone();
-        let palette_pre = palette.clone();
+        let opts = self.opts.clone();
+        let opts_pre = opts.clone();
         let font_family = self.resolved_font_family();
         let font_family_pre = font_family.clone();
-        let font_size = self.font_size;
+        let highlighter = self.highlighter.clone();
+        let hovered_url = self.hovered_url.clone();
+        let cursor_blink_visible = !opts.cursor_blink || self.cursor_blink_on;
+        let visual_bell_active = self
+            .visual_bell_until
+            .is_some_and(|until| Instant::now() < until);
         let metrics_arc = self.metrics.clone();
         let metrics_paint = self.metrics.clone();
-        let bg = palette.background;
+        let bg = opts.palette.background;
 
-        div()
+        let mut root = div()
             .id("bt-terminal-surface")
             .size_full()
             .bg(bg)
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
+            .on_mouse_down(MouseButton::Middle, cx.listener(Self::handle_mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::handle_mouse_down))
             .on_mouse_move(cx.listener(Self::handle_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_mouse_up))
-            .on_scroll(cx.listener(Self::handle_scroll))
-            .child(
-                canvas(
-                    move |bounds: Bounds<Pixels>, window: &mut Window, _cx: &mut App| {
-                        let pad_x = 10.0f32;
-                        let pad_y = 8.0f32;
-                        let base_font = make_terminal_font(font_family_pre.clone(), false, false);
-                        let measure_run = TextRun {
-                            len: 8,
-                            font: base_font,
-                            color: palette_pre.foreground,
-                            background_color: None,
-                            underline: None,
-                            strikethrough: None,
+            .on_scroll(cx.listener(Self::handle_scroll));
+
+        if hovered_url.is_some() {
+            root = root.cursor_pointer();
+        }
+
+        root.child(
+            canvas(
+                move |bounds: Bounds<Pixels>, window: &mut Window, _cx: &mut App| {
+                    let pad_x = opts_pre.padding_x;
+                    let pad_y = opts_pre.padding_y;
+                    let base_font = make_terminal_font(
+                        font_family_pre.clone(),
+                        &opts_pre.cjk_font_family,
+                        opts_pre.font_weight,
+                        false,
+                        false,
+                    );
+                    let measure_run = TextRun {
+                        len: 8,
+                        font: base_font,
+                        color: opts_pre.palette.foreground,
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    };
+                    let shaped_sample = window.text_system().shape_line(
+                        "00000000".into(),
+                        px(opts_pre.font_size),
+                        &[measure_run],
+                        None,
+                    );
+                    let raw_cell_w = f32::from(shaped_sample.width) / 8.0;
+                    let cell_w = (raw_cell_w + opts_pre.letter_spacing)
+                        .round()
+                        .max((opts_pre.font_size * 0.55).round())
+                        .max(6.0);
+                    let cell_h = (opts_pre.font_size * opts_pre.line_height)
+                        .round()
+                        .max(opts_pre.font_size + 4.0);
+
+                    let has_blocks = opts_pre.command_marks && !emu.command_blocks().is_empty();
+                    let gutter_w = if has_blocks { 16.0 } else { 0.0 };
+
+                    let avail_w = (f32::from(bounds.size.width) - pad_x * 2.0 - gutter_w - 6.0)
+                        .max(cell_w * 20.0);
+                    let avail_h =
+                        (f32::from(bounds.size.height) - pad_y * 2.0).max(cell_h * 4.0);
+                    let target_cols = ((avail_w / cell_w).floor() as u16).clamp(20, 400);
+                    let target_rows = ((avail_h / cell_h).floor() as u16).clamp(4, 200);
+
+                    if emu.resize(target_cols, target_rows) {
+                        if let Some(ref t) = transport {
+                            let t = t.clone();
+                            tokio_handle.spawn(async move {
+                                let _ = t.resize(target_cols, target_rows).await;
+                            });
+                        }
+                    }
+
+                    let snap = emu.snapshot();
+                    {
+                        let mut m = metrics_arc.lock();
+                        m.cell_w = cell_w;
+                        m.cell_h = cell_h;
+                        m.gutter_w = gutter_w;
+                        m.origin_x = f32::from(bounds.origin.x) + pad_x + gutter_w;
+                        m.origin_y = f32::from(bounds.origin.y) + pad_y;
+                        m.cursor_col = snap.cursor.col;
+                        m.cursor_row = snap.cursor.row;
+                    }
+
+                    (cell_w, cell_h, pad_x, pad_y, gutter_w, snap)
+                },
+                move |bounds: Bounds<Pixels>,
+                      (cell_w, cell_h, pad_x, pad_y, gutter_w, snap),
+                      window: &mut Window,
+                      cx: &mut App| {
+                    window.handle_input(
+                        &focus_handle,
+                        ElementInputHandler::new(bounds, entity.clone()),
+                        cx,
+                    );
+
+                    let palette = &opts.palette;
+                    window.paint_quad(fill(bounds, palette.background));
+
+                    let origin_x = f32::from(bounds.origin.x) + pad_x + gutter_w;
+                    let origin_y = f32::from(bounds.origin.y) + pad_y;
+
+                    // Subtle active prompt row guide when focused at live bottom
+                    if is_focused
+                        && snap.display_offset == 0
+                        && snap.cursor.visible
+                        && snap.cursor.row < snap.rows
+                    {
+                        let row_guide = Bounds {
+                            origin: point(
+                                bounds.origin.x,
+                                px(origin_y + (snap.cursor.row as f32) * cell_h),
+                            ),
+                            size: size(bounds.size.width, px(cell_h)),
                         };
-                        // Average across 8 monospace characters and snap to crisp pixel pitch
-                        let shaped_sample = window.text_system().shape_line(
-                            "00000000".into(),
-                            px(font_size),
-                            &[measure_run],
-                            None,
-                        );
-                        let raw_cell_w = f32::from(shaped_sample.width) / 8.0;
-                        let cell_w = raw_cell_w.round().max((font_size * 0.55).round()).max(6.0);
-                        let cell_h = (font_size * 1.42).round().max(font_size + 4.0);
+                        window.paint_quad(fill(row_guide, palette.cursor.opacity(0.045)));
+                    }
 
-                        // Leave 8px on the right for the overlay scrollbar
-                        let avail_w =
-                            (f32::from(bounds.size.width) - pad_x * 2.0 - 6.0).max(cell_w * 20.0);
-                        let avail_h =
-                            (f32::from(bounds.size.height) - pad_y * 2.0).max(cell_h * 4.0);
-                        let target_cols = ((avail_w / cell_w).floor() as u16).clamp(20, 400);
-                        let target_rows = ((avail_h / cell_h).floor() as u16).clamp(4, 200);
-
-                        if emu.resize(target_cols, target_rows) {
-                            if let Some(ref t) = transport {
-                                let t = t.clone();
-                                tokio_handle.spawn(async move {
-                                    let _ = t.resize(target_cols, target_rows).await;
-                                });
-                            }
+                    let mut rows: Vec<Vec<&RenderCell>> = vec![Vec::new(); snap.rows];
+                    for cell in &snap.cells {
+                        if cell.row < snap.rows {
+                            rows[cell.row].push(cell);
                         }
+                    }
 
-                        let snap = emu.snapshot();
-                        {
-                            let mut m = metrics_arc.lock();
-                            m.cell_w = cell_w;
-                            m.cell_h = cell_h;
-                            m.origin_x = f32::from(bounds.origin.x) + pad_x;
-                            m.origin_y = f32::from(bounds.origin.y) + pad_y;
-                            m.cursor_col = snap.cursor.col;
-                            m.cursor_row = snap.cursor.row;
-                        }
+                    let mut cursor_under_cell: Option<RenderCell> = None;
+                    let search_match_bg: Hsla = rgb(0xeab308).into();
+                    let search_active_bg: Hsla = rgb(0xf97316).into();
+                    let search_fg: Hsla = rgb(0x111317).into();
+                    let link_color: Hsla = rgb(palette.ansi[4]).into();
+                    let ok_dot: Hsla = rgb(palette.ansi[2]).into();
+                    let err_dot: Hsla = rgb(palette.ansi[1]).into();
 
-                        (cell_w, cell_h, pad_x, pad_y, snap)
-                    },
-                    move |bounds: Bounds<Pixels>,
-                          (cell_w, cell_h, pad_x, pad_y, snap),
-                          window: &mut Window,
-                          cx: &mut App| {
-                        // Register OS text / IME input handler on this surface
-                        window.handle_input(
-                            &focus_handle,
-                            ElementInputHandler::new(bounds, entity.clone()),
-                            cx,
-                        );
+                    let mut all_row_urls: Vec<Vec<DetectedUrl>> = vec![Vec::new(); snap.rows];
+                    let mut row_fold_ids: Vec<Option<u64>> = vec![None; snap.rows];
 
-                        // 1. Paint solid Oxide terminal background
-                        window.paint_quad(fill(bounds, palette.background));
+                    for (row_idx, row_cells) in rows.iter_mut().enumerate() {
+                        let y = origin_y + (row_idx as f32) * cell_h;
+                        let abs_line = snap.row_abs_lines.get(row_idx).copied().unwrap_or(0);
 
-                        let origin_x = f32::from(bounds.origin.x) + pad_x;
-                        let origin_y = f32::from(bounds.origin.y) + pad_y;
-
-                        // Subtle active prompt row guide when focused at live bottom
-                        if is_focused
-                            && snap.display_offset == 0
-                            && snap.cursor.visible
-                            && snap.cursor.row < snap.rows
-                        {
-                            let row_guide = Bounds {
-                                origin: point(
-                                    bounds.origin.x,
-                                    px(origin_y + (snap.cursor.row as f32) * cell_h),
-                                ),
-                                size: size(bounds.size.width, px(cell_h)),
-                            };
-                            window.paint_quad(fill(row_guide, palette.cursor.opacity(0.045)));
-                        }
-
-                        // Bucket cells per visible row
-                        let mut rows: Vec<Vec<&RenderCell>> = vec![Vec::new(); snap.rows];
-                        for cell in &snap.cells {
-                            if cell.row < snap.rows {
-                                rows[cell.row].push(cell);
-                            }
-                        }
-
-                        let mut cursor_under_cell: Option<RenderCell> = None;
-                        let search_match_bg: Hsla = rgb(0xeab308).into();
-                        let search_active_bg: Hsla = rgb(0xf97316).into();
-                        let search_fg: Hsla = rgb(0x111317).into();
-
-                        for (row_idx, row_cells) in rows.iter_mut().enumerate() {
-                            if row_cells.is_empty() {
-                                continue;
-                            }
-                            row_cells.sort_by_key(|c| c.col);
-                            let y = origin_y + (row_idx as f32) * cell_h;
-
-                            // Pass A: Cell backgrounds, search highlights & selection quads
-                            for cell in row_cells.iter() {
-                                if cell.wide_spacer {
-                                    continue;
-                                }
-                                if is_focused
-                                    && snap.cursor.visible
-                                    && snap.cursor.shape == CursorShape::Block
-                                    && cell.row == snap.cursor.row
-                                    && cell.col == snap.cursor.col
-                                {
-                                    cursor_under_cell = Some((*cell).clone());
-                                }
-
-                                let (mut fg_c, mut bg_c) = (cell.fg, cell.bg);
-                                if cell.inverse {
-                                    std::mem::swap(&mut fg_c, &mut bg_c);
-                                }
-                                let _ = fg_c;
-                                let width_cols = if cell.wide { 2.0 } else { 1.0 };
-                                let cell_bounds = Bounds {
-                                    origin: point(px(origin_x + (cell.col as f32) * cell_w), px(y)),
-                                    size: size(px(cell_w * width_cols), px(cell_h)),
+                        // OxideTerm Command Marks gutter & folded output pill
+                        if opts.command_marks && !snap.command_blocks.is_empty() {
+                            if let Some(blk) = snap
+                                .command_blocks
+                                .iter()
+                                .find(|b| b.prompt_line == abs_line)
+                            {
+                                let dot_color = match blk.exit_code {
+                                    Some(0) => ok_dot,
+                                    Some(_) => err_dot,
+                                    None => palette.cursor.opacity(0.75),
                                 };
-
-                                if cell.search_active {
-                                    window.paint_quad(fill(cell_bounds, search_active_bg));
-                                } else if cell.search_match {
-                                    window.paint_quad(fill(cell_bounds, search_match_bg.opacity(0.45)));
-                                } else if cell.selected {
-                                    window.paint_quad(fill(cell_bounds, palette.selection_bg));
-                                } else if bg_c != AnsiColor::Named(NamedColor::Background) {
-                                    window.paint_quad(fill(cell_bounds, palette.resolve(bg_c)));
-                                }
-                            }
-
-                            // Pass B: Cell-locked foreground glyphs & hardware box-drawing
-                            let mut run_start_col: Option<usize> = None;
-                            let mut run_end_col: usize = 0;
-                            let mut run_text = String::new();
-                            let mut run_style: Option<RunStyle> = None;
-
-                            let flush_ascii_run = |start_col: &mut Option<usize>,
-                                                   text: &mut String,
-                                                   style: &mut Option<RunStyle>,
-                                                   window: &mut Window,
-                                                   cx: &mut App| {
-                                if let (Some(sc), Some(st)) = (start_col.take(), style.take()) {
-                                    if !text.is_empty() {
-                                        let run = build_text_run(
-                                            text.len(),
-                                            &font_family,
-                                            st.color,
-                                            st.bold,
-                                            st.italic,
-                                            st.underline,
-                                            st.strikeout,
-                                        );
-                                        let shaped = window.text_system().shape_line(
-                                            std::mem::take(text).into(),
-                                            px(font_size),
-                                            &[run],
-                                            Some(px(cell_w)),
-                                        );
-                                        let _ = shaped.paint(
-                                            point(px(origin_x + (sc as f32) * cell_w), px(y)),
-                                            px(cell_h),
-                                            TextAlign::Left,
-                                            None,
-                                            window,
-                                            cx,
-                                        );
-                                    } else {
-                                        text.clear();
-                                    }
-                                }
-                            };
-
-                            for cell in row_cells.iter() {
-                                if cell.wide_spacer {
-                                    continue;
-                                }
-                                let ch = cell.ch;
-                                if ch == '\0' || ch == ' ' {
-                                    // Still draw underline/strikeout on styled spaces if present
-                                    if cell.underline || cell.strikeout {
-                                        flush_ascii_run(
-                                            &mut run_start_col,
-                                            &mut run_text,
-                                            &mut run_style,
-                                            window,
-                                            cx,
-                                        );
-                                        let fg_hsla = resolve_cell_fg(cell, &palette, search_fg);
-                                        paint_cell_decorations(
-                                            window,
-                                            origin_x + (cell.col as f32) * cell_w,
-                                            y,
-                                            cell_w,
-                                            cell_h,
-                                            fg_hsla,
-                                            cell.underline,
-                                            cell.strikeout,
-                                        );
-                                    }
-                                    continue;
-                                }
-
-                                let fg_hsla = resolve_cell_fg(cell, &palette, search_fg);
-
-                                // 1) Pixel-perfect vector Box Drawing & Block Elements (`U+2500..=U+259F`)
-                                if ('\u{2500}'..='\u{259F}').contains(&ch)
-                                    && paint_box_or_block_glyph(
-                                        window,
-                                        ch,
-                                        origin_x + (cell.col as f32) * cell_w,
-                                        y,
-                                        cell_w,
-                                        cell_h,
-                                        fg_hsla,
-                                    )
-                                {
-                                    flush_ascii_run(
-                                        &mut run_start_col,
-                                        &mut run_text,
-                                        &mut run_style,
-                                        window,
-                                        cx,
-                                    );
-                                    continue;
-                                }
-
-                                // 2) Contiguous printable ASCII single-width run (`'!'..='~'`)
-                                if !cell.wide && ('!'..='~').contains(&ch) {
-                                    let st = RunStyle {
-                                        color: fg_hsla,
-                                        bold: cell.bold,
-                                        italic: cell.italic,
-                                        underline: cell.underline,
-                                        strikeout: cell.strikeout,
-                                    };
-                                    if run_start_col.is_some()
-                                        && cell.col == run_end_col
-                                        && run_style == Some(st)
-                                    {
-                                        run_text.push(ch);
-                                        run_end_col = cell.col + 1;
-                                    } else {
-                                        flush_ascii_run(
-                                            &mut run_start_col,
-                                            &mut run_text,
-                                            &mut run_style,
-                                            window,
-                                            cx,
-                                        );
-                                        run_start_col = Some(cell.col);
-                                        run_end_col = cell.col + 1;
-                                        run_style = Some(st);
-                                        run_text.push(ch);
-                                    }
-                                } else {
-                                    // 3) CJK wide char / Unicode symbol: anchored strictly inside its own 1x or 2x cell box
-                                    flush_ascii_run(
-                                        &mut run_start_col,
-                                        &mut run_text,
-                                        &mut run_style,
-                                        window,
-                                        cx,
-                                    );
-                                    let slot_w = cell_w * if cell.wide { 2.0 } else { 1.0 };
-                                    let mut buf = [0u8; 4];
-                                    let s = ch.encode_utf8(&mut buf);
+                                let gx = f32::from(bounds.origin.x) + pad_x + 3.0;
+                                if opts.command_folding && blk.can_fold() {
+                                    row_fold_ids[row_idx] = Some(blk.id);
+                                    let glyph = if blk.folded { "▸" } else { "▾" };
                                     let run = build_text_run(
-                                        s.len(),
+                                        glyph.len(),
                                         &font_family,
-                                        fg_hsla,
-                                        cell.bold,
-                                        cell.italic,
-                                        cell.underline,
-                                        cell.strikeout,
+                                        &opts.cjk_font_family,
+                                        opts.font_weight,
+                                        dot_color,
+                                        true,
+                                        false,
+                                        false,
+                                        false,
                                     );
                                     let shaped = window.text_system().shape_line(
-                                        SharedString::from(s.to_string()),
-                                        px(font_size),
+                                        SharedString::from(glyph),
+                                        px(opts.font_size * 0.85),
                                         &[run],
                                         None,
                                     );
-                                    let glyph_w = f32::from(shaped.width);
-                                    let x_offset = ((slot_w - glyph_w) * 0.5).max(0.0);
                                     let _ = shaped.paint(
-                                        point(
-                                            px(origin_x + (cell.col as f32) * cell_w + x_offset),
-                                            px(y),
-                                        ),
+                                        point(px(gx), px(y)),
                                         px(cell_h),
                                         TextAlign::Left,
                                         None,
                                         window,
                                         cx,
                                     );
+                                } else {
+                                    window.paint_quad(fill(
+                                        Bounds {
+                                            origin: point(px(gx + 2.0), px(y + cell_h * 0.35)),
+                                            size: size(px(5.0), px(5.0)),
+                                        },
+                                        dot_color,
+                                    ));
                                 }
                             }
 
-                            flush_ascii_run(
-                                &mut run_start_col,
-                                &mut run_text,
-                                &mut run_style,
-                                window,
-                                cx,
-                            );
+                            // If this line belongs to a folded command's hidden output, render summary pill on first hidden line & skip remaining hidden rows
+                            if opts.command_folding {
+                                if let Some(folded_blk) = snap.command_blocks.iter().find(|b| {
+                                    b.folded
+                                        && b.output_start_line.is_some_and(|s| abs_line >= s)
+                                        && b.end_line.is_some_and(|e| abs_line < e)
+                                }) {
+                                    if folded_blk.output_start_line == Some(abs_line) {
+                                        let hidden = folded_blk.hidden_output_lines();
+                                        let exit_tag = match folded_blk.exit_code {
+                                            Some(c) if c != 0 => format!(" · exit {c}"),
+                                            _ => String::new(),
+                                        };
+                                        let label = format!(
+                                            "▸ 已折叠 {hidden} 行输出{exit_tag}（点击左侧 ▸ 展开）"
+                                        );
+                                        let pill_color = match folded_blk.exit_code {
+                                            Some(c) if c != 0 => err_dot,
+                                            _ => palette.foreground.opacity(0.75),
+                                        };
+                                        window.paint_quad(fill(
+                                            Bounds {
+                                                origin: point(px(origin_x), px(y + 1.0)),
+                                                size: size(
+                                                    px((snap.cols as f32 * cell_w).min(420.0)),
+                                                    px((cell_h - 2.0).max(10.0)),
+                                                ),
+                                            },
+                                            palette.cursor.opacity(0.12),
+                                        ));
+                                        let run = build_text_run(
+                                            label.len(),
+                                            &font_family,
+                                            &opts.cjk_font_family,
+                                            opts.font_weight,
+                                            pill_color,
+                                            false,
+                                            true,
+                                            false,
+                                            false,
+                                        );
+                                        let shaped = window.text_system().shape_line(
+                                            SharedString::from(label),
+                                            px((opts.font_size - 1.0).max(10.0)),
+                                            &[run],
+                                            None,
+                                        );
+                                        let _ = shaped.paint(
+                                            point(px(origin_x + 6.0), px(y)),
+                                            px(cell_h),
+                                            TextAlign::Left,
+                                            None,
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                    continue;
+                                }
+                            }
                         }
 
-                        // 3. Paint Focus-Aware OxideTerm Cursor
-                        if snap.cursor.visible && snap.cursor.row < snap.rows {
-                            let cx_px = origin_x + (snap.cursor.col as f32) * cell_w;
-                            let cy_px = origin_y + (snap.cursor.row as f32) * cell_h;
-                            let cur_w = if cursor_under_cell.as_ref().is_some_and(|c| c.wide) {
-                                cell_w * 2.0
-                            } else {
-                                cell_w
+                        if row_cells.is_empty() {
+                            continue;
+                        }
+                        row_cells.sort_by_key(|c| c.col);
+
+                        // Build plain row text for semantic output highlighting & URL detection
+                        let mut row_text = String::with_capacity(snap.cols);
+                        let mut byte_to_col: Vec<(usize, usize)> = Vec::with_capacity(snap.cols);
+                        for cell in row_cells.iter() {
+                            if cell.wide_spacer {
+                                continue;
+                            }
+                            let ch = if cell.ch == '\0' { ' ' } else { cell.ch };
+                            let start_b = row_text.len();
+                            row_text.push(ch);
+                            let width = if cell.wide { 2 } else { 1 };
+                            for _ in start_b..row_text.len() {
+                                byte_to_col.push((cell.col, (cell.col + width).min(snap.cols)));
+                            }
+                        }
+
+                        let row_urls = highlighter.detect_urls(&row_text, &byte_to_col);
+                        let hl_overrides = if opts.semantic_highlight {
+                            highlighter.highlight_row(&row_text, &byte_to_col, snap.cols)
+                        } else {
+                            Vec::new()
+                        };
+                        all_row_urls[row_idx] = row_urls;
+
+                        // Pass A: Cell backgrounds, search highlights, semantic highlight bg & selection quads
+                        for cell in row_cells.iter() {
+                            if cell.wide_spacer {
+                                continue;
+                            }
+                            if is_focused
+                                && snap.cursor.visible
+                                && cell.row == snap.cursor.row
+                                && cell.col == snap.cursor.col
+                            {
+                                cursor_under_cell = Some((*cell).clone());
+                            }
+
+                            let (_fg_c, mut bg_c) = (cell.fg, cell.bg);
+                            if cell.inverse {
+                                bg_c = cell.fg;
+                            }
+                            let width_cols = if cell.wide { 2.0 } else { 1.0 };
+                            let cell_bounds = Bounds {
+                                origin: point(px(origin_x + (cell.col as f32) * cell_w), px(y)),
+                                size: size(px(cell_w * width_cols), px(cell_h)),
                             };
 
-                            if !is_focused {
-                                // Unfocused: crisp 1px hollow outline box
-                                paint_rect_outline(
-                                    window,
-                                    cx_px,
-                                    cy_px,
-                                    cur_w,
-                                    cell_h,
-                                    1.0,
-                                    palette.cursor.opacity(0.85),
-                                );
-                            } else {
-                                match snap.cursor.shape {
-                                    CursorShape::Underline => {
-                                        window.paint_quad(fill(
-                                            Bounds {
-                                                origin: point(px(cx_px), px(cy_px + cell_h - 2.0)),
-                                                size: size(px(cur_w), px(2.0)),
-                                            },
-                                            palette.cursor,
-                                        ));
+                            if cell.search_active {
+                                window.paint_quad(fill(cell_bounds, search_active_bg));
+                            } else if cell.search_match {
+                                window.paint_quad(fill(cell_bounds, search_match_bg.opacity(0.45)));
+                            } else if cell.selected {
+                                window.paint_quad(fill(cell_bounds, palette.selection_bg));
+                            } else if bg_c != AnsiColor::Named(NamedColor::Background) {
+                                window.paint_quad(fill(cell_bounds, palette.resolve(bg_c)));
+                            } else if let Some(Some(hl)) = hl_overrides.get(cell.col) {
+                                if let Some(hl_bg) = hl.bg {
+                                    window.paint_quad(fill(cell_bounds, hl_bg.opacity(0.65)));
+                                }
+                            }
+                        }
+
+                        // Pass B: Cell-locked foreground glyphs & hardware box-drawing
+                        let mut run_start_col: Option<usize> = None;
+                        let mut run_end_col: usize = 0;
+                        let mut run_text = String::new();
+                        let mut run_style: Option<RunStyle> = None;
+
+                        let flush_ascii_run = |start_col: &mut Option<usize>,
+                                               text: &mut String,
+                                               style: &mut Option<RunStyle>,
+                                               window: &mut Window,
+                                               cx: &mut App| {
+                            if let (Some(sc), Some(st)) = (start_col.take(), style.take()) {
+                                if !text.is_empty() {
+                                    let run = build_text_run(
+                                        text.len(),
+                                        &font_family,
+                                        &opts.cjk_font_family,
+                                        opts.font_weight,
+                                        st.color,
+                                        st.bold,
+                                        st.italic,
+                                        st.underline,
+                                        st.strikeout,
+                                    );
+                                    let shaped = window.text_system().shape_line(
+                                        std::mem::take(text).into(),
+                                        px(opts.font_size),
+                                        &[run],
+                                        Some(px(cell_w)),
+                                    );
+                                    let pos = point(px(origin_x + (sc as f32) * cell_w), px(y));
+                                    if opts.optical_bloom {
+                                        let _ = shaped.paint(
+                                            point(px(origin_x + (sc as f32) * cell_w + 0.5), px(y)),
+                                            px(cell_h),
+                                            TextAlign::Left,
+                                            None,
+                                            window,
+                                            cx,
+                                        );
                                     }
-                                    CursorShape::Beam => {
-                                        window.paint_quad(fill(
-                                            Bounds {
-                                                origin: point(px(cx_px), px(cy_px)),
-                                                size: size(px(2.0), px(cell_h)),
-                                            },
-                                            palette.cursor,
-                                        ));
+                                    let _ = shaped.paint(
+                                        pos,
+                                        px(cell_h),
+                                        TextAlign::Left,
+                                        None,
+                                        window,
+                                        cx,
+                                    );
+                                } else {
+                                    text.clear();
+                                }
+                            }
+                        };
+
+                        for cell in row_cells.iter() {
+                            if cell.wide_spacer {
+                                continue;
+                            }
+                            let ch = cell.ch;
+                            let is_hovered_link = hovered_url.as_ref().is_some_and(
+                                |(hr, sc, ec, _)| *hr == row_idx && cell.col >= *sc && cell.col < *ec,
+                            );
+
+                            let mut fg_hsla = resolve_cell_fg(cell, palette, search_fg);
+                            let mut bold = cell.bold;
+                            let underline = cell.underline || is_hovered_link;
+
+                            if is_hovered_link {
+                                fg_hsla = link_color;
+                            } else if !cell.search_active
+                                && cell.fg == AnsiColor::Named(NamedColor::Foreground)
+                            {
+                                if let Some(Some(hl)) = hl_overrides.get(cell.col) {
+                                    if let Some(hl_fg) = hl.fg {
+                                        fg_hsla = hl_fg;
                                     }
-                                    _ => {
-                                        window.paint_quad(fill(
-                                            Bounds {
-                                                origin: point(px(cx_px), px(cy_px)),
-                                                size: size(px(cur_w), px(cell_h)),
-                                            },
-                                            palette.cursor,
-                                        ));
-                                        // Redraw character underneath block cursor in inverse background color
-                                        if let Some(under) = cursor_under_cell {
-                                            if under.ch != '\0' && under.ch != ' ' {
-                                                let mut buf = [0u8; 4];
-                                                let s = under.ch.encode_utf8(&mut buf);
-                                                let run = build_text_run(
-                                                    s.len(),
-                                                    &font_family,
-                                                    palette.background,
-                                                    true,
-                                                    under.italic,
-                                                    false,
-                                                    false,
-                                                );
-                                                let shaped = window.text_system().shape_line(
-                                                    SharedString::from(s.to_string()),
-                                                    px(font_size),
-                                                    &[run],
-                                                    None,
-                                                );
-                                                let x_off =
-                                                    ((cur_w - f32::from(shaped.width)) * 0.5).max(0.0);
-                                                let _ = shaped.paint(
-                                                    point(px(cx_px + x_off), px(cy_px)),
-                                                    px(cell_h),
-                                                    TextAlign::Left,
-                                                    None,
-                                                    window,
-                                                    cx,
-                                                );
-                                            }
-                                        }
-                                    }
+                                    bold = bold || hl.bold;
                                 }
                             }
 
-                            // 4. Inline IME Composition Preedit Box at Cursor
-                            if !ime_preedit.is_empty() {
+                            if ch == '\0' || ch == ' ' {
+                                if underline || cell.strikeout {
+                                    flush_ascii_run(
+                                        &mut run_start_col,
+                                        &mut run_text,
+                                        &mut run_style,
+                                        window,
+                                        cx,
+                                    );
+                                    paint_cell_decorations(
+                                        window,
+                                        origin_x + (cell.col as f32) * cell_w,
+                                        y,
+                                        cell_w,
+                                        cell_h,
+                                        fg_hsla,
+                                        underline,
+                                        cell.strikeout,
+                                    );
+                                }
+                                continue;
+                            }
+
+                            if ('\u{2500}'..='\u{259F}').contains(&ch)
+                                && paint_box_or_block_glyph(
+                                    window,
+                                    ch,
+                                    origin_x + (cell.col as f32) * cell_w,
+                                    y,
+                                    cell_w,
+                                    cell_h,
+                                    fg_hsla,
+                                )
+                            {
+                                flush_ascii_run(
+                                    &mut run_start_col,
+                                    &mut run_text,
+                                    &mut run_style,
+                                    window,
+                                    cx,
+                                );
+                                continue;
+                            }
+
+                            if !cell.wide && ('!'..='~').contains(&ch) {
+                                let st = RunStyle {
+                                    color: fg_hsla,
+                                    bold,
+                                    italic: cell.italic,
+                                    underline,
+                                    strikeout: cell.strikeout,
+                                };
+                                if run_start_col.is_some()
+                                    && cell.col == run_end_col
+                                    && run_style == Some(st)
+                                {
+                                    run_text.push(ch);
+                                    run_end_col = cell.col + 1;
+                                } else {
+                                    flush_ascii_run(
+                                        &mut run_start_col,
+                                        &mut run_text,
+                                        &mut run_style,
+                                        window,
+                                        cx,
+                                    );
+                                    run_start_col = Some(cell.col);
+                                    run_end_col = cell.col + 1;
+                                    run_style = Some(st);
+                                    run_text.push(ch);
+                                }
+                            } else {
+                                flush_ascii_run(
+                                    &mut run_start_col,
+                                    &mut run_text,
+                                    &mut run_style,
+                                    window,
+                                    cx,
+                                );
+                                let slot_w = cell_w * if cell.wide { 2.0 } else { 1.0 };
+                                let mut buf = [0u8; 4];
+                                let s = ch.encode_utf8(&mut buf);
                                 let run = build_text_run(
-                                    ime_preedit.len(),
+                                    s.len(),
                                     &font_family,
-                                    palette.foreground,
-                                    false,
-                                    false,
-                                    true,
-                                    false,
+                                    &opts.cjk_font_family,
+                                    opts.font_weight,
+                                    fg_hsla,
+                                    bold,
+                                    cell.italic,
+                                    underline,
+                                    cell.strikeout,
                                 );
                                 let shaped = window.text_system().shape_line(
-                                    SharedString::from(ime_preedit.clone()),
-                                    px(font_size),
+                                    SharedString::from(s.to_string()),
+                                    px(opts.font_size),
                                     &[run],
                                     None,
                                 );
-                                let pre_w = f32::from(shaped.width) + 8.0;
-                                let pre_bounds = Bounds {
-                                    origin: point(px(cx_px), px(cy_px)),
-                                    size: size(px(pre_w), px(cell_h)),
-                                };
-                                window.paint_quad(fill(pre_bounds, palette.background));
-                                paint_rect_outline(
-                                    window,
-                                    cx_px,
-                                    cy_px,
-                                    pre_w,
-                                    cell_h,
-                                    1.0,
-                                    palette.cursor,
-                                );
+                                let glyph_w = f32::from(shaped.width);
+                                let x_offset = ((slot_w - glyph_w) * 0.5).max(0.0);
                                 let _ = shaped.paint(
-                                    point(px(cx_px + 4.0), px(cy_px)),
+                                    point(
+                                        px(origin_x + (cell.col as f32) * cell_w + x_offset),
+                                        px(y),
+                                    ),
                                     px(cell_h),
                                     TextAlign::Left,
                                     None,
@@ -1149,49 +1559,225 @@ impl Render for TerminalView {
                             }
                         }
 
-                        // 5. Minimal GPU Scrollbar Thumb & Scrollback Indicator
-                        if snap.history_size > 0 {
-                            let total_lines = (snap.history_size + snap.rows).max(1) as f32;
-                            let track_h = (f32::from(bounds.size.height) - 8.0).max(24.0);
-                            let thumb_h =
-                                ((snap.rows as f32 / total_lines) * track_h).clamp(20.0, track_h);
-                            let max_scroll = snap.history_size as f32;
-                            let ratio_from_top =
-                                ((max_scroll - snap.display_offset as f32) / max_scroll)
-                                    .clamp(0.0, 1.0);
-                            let thumb_y = f32::from(bounds.origin.y)
-                                + 4.0
-                                + ratio_from_top * (track_h - thumb_h);
-                            let thumb_x =
-                                f32::from(bounds.origin.x) + f32::from(bounds.size.width) - 6.0;
-                            let alpha = if snap.display_offset > 0 { 0.55 } else { 0.22 };
-                            window.paint_quad(fill(
-                                Bounds {
-                                    origin: point(px(thumb_x), px(thumb_y)),
-                                    size: size(px(4.0), px(thumb_h)),
-                                },
-                                palette.foreground.opacity(alpha),
-                            ));
+                        flush_ascii_run(
+                            &mut run_start_col,
+                            &mut run_text,
+                            &mut run_style,
+                            window,
+                            cx,
+                        );
+                    }
+
+                    // Store detected URLs & fold hit targets for mouse events
+                    {
+                        let mut m = metrics_paint.lock();
+                        m.row_urls = all_row_urls;
+                        m.row_fold_block_ids = row_fold_ids;
+                    }
+
+                    // 3. Paint Focus-Aware & Blink-Aware OxideTerm Cursor
+                    if snap.cursor.visible && snap.cursor.row < snap.rows {
+                        let cx_px = origin_x + (snap.cursor.col as f32) * cell_w;
+                        let cy_px = origin_y + (snap.cursor.row as f32) * cell_h;
+                        let cur_w = if cursor_under_cell.as_ref().is_some_and(|c| c.wide) {
+                            cell_w * 2.0
+                        } else {
+                            cell_w
+                        };
+
+                        if !is_focused {
+                            paint_rect_outline(
+                                window,
+                                cx_px,
+                                cy_px,
+                                cur_w,
+                                cell_h,
+                                1.0,
+                                palette.cursor.opacity(0.85),
+                            );
+                        } else if cursor_blink_visible {
+                            // Combine app-requested VT cursor shape with user default style
+                            let effective_shape = match snap.cursor.shape {
+                                CursorShape::Underline => TerminalCursorStyle::Underline,
+                                CursorShape::Beam => TerminalCursorStyle::Beam,
+                                _ => opts.cursor_style,
+                            };
+                            match effective_shape {
+                                TerminalCursorStyle::Underline => {
+                                    window.paint_quad(fill(
+                                        Bounds {
+                                            origin: point(px(cx_px), px(cy_px + cell_h - 2.0)),
+                                            size: size(px(cur_w), px(2.0)),
+                                        },
+                                        palette.cursor,
+                                    ));
+                                }
+                                TerminalCursorStyle::Beam => {
+                                    window.paint_quad(fill(
+                                        Bounds {
+                                            origin: point(px(cx_px), px(cy_px)),
+                                            size: size(px(2.0), px(cell_h)),
+                                        },
+                                        palette.cursor,
+                                    ));
+                                }
+                                TerminalCursorStyle::Block => {
+                                    window.paint_quad(fill(
+                                        Bounds {
+                                            origin: point(px(cx_px), px(cy_px)),
+                                            size: size(px(cur_w), px(cell_h)),
+                                        },
+                                        palette.cursor,
+                                    ));
+                                    if let Some(under) = cursor_under_cell {
+                                        if under.ch != '\0' && under.ch != ' ' {
+                                            let mut buf = [0u8; 4];
+                                            let s = under.ch.encode_utf8(&mut buf);
+                                            let run = build_text_run(
+                                                s.len(),
+                                                &font_family,
+                                                &opts.cjk_font_family,
+                                                opts.font_weight,
+                                                palette.background,
+                                                true,
+                                                under.italic,
+                                                false,
+                                                false,
+                                            );
+                                            let shaped = window.text_system().shape_line(
+                                                SharedString::from(s.to_string()),
+                                                px(opts.font_size),
+                                                &[run],
+                                                None,
+                                            );
+                                            let x_off =
+                                                ((cur_w - f32::from(shaped.width)) * 0.5).max(0.0);
+                                            let _ = shaped.paint(
+                                                point(px(cx_px + x_off), px(cy_px)),
+                                                px(cell_h),
+                                                TextAlign::Left,
+                                                None,
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
                         }
 
-                        let _ = &metrics_paint;
-                    },
-                )
-                .size_full(),
+                        // 4. Inline IME Composition Preedit Box at Cursor
+                        if !ime_preedit.is_empty() {
+                            let run = build_text_run(
+                                ime_preedit.len(),
+                                &font_family,
+                                &opts.cjk_font_family,
+                                opts.font_weight,
+                                palette.foreground,
+                                false,
+                                false,
+                                true,
+                                false,
+                            );
+                            let shaped = window.text_system().shape_line(
+                                SharedString::from(ime_preedit.clone()),
+                                px(opts.font_size),
+                                &[run],
+                                None,
+                            );
+                            let pre_w = f32::from(shaped.width) + 8.0;
+                            let pre_bounds = Bounds {
+                                origin: point(px(cx_px), px(cy_px)),
+                                size: size(px(pre_w), px(cell_h)),
+                            };
+                            window.paint_quad(fill(pre_bounds, palette.background));
+                            paint_rect_outline(
+                                window,
+                                cx_px,
+                                cy_px,
+                                pre_w,
+                                cell_h,
+                                1.0,
+                                palette.cursor,
+                            );
+                            let _ = shaped.paint(
+                                point(px(cx_px + 4.0), px(cy_px)),
+                                px(cell_h),
+                                TextAlign::Left,
+                                None,
+                                window,
+                                cx,
+                            );
+                        }
+                    }
+
+                    // 5. Optional subtle OxideTerm CRT scanlines overlay
+                    if opts.crt_effect {
+                        let top = f32::from(bounds.origin.y);
+                        let height = f32::from(bounds.size.height);
+                        let scan_color = palette.foreground.opacity(0.035);
+                        let mut sy = top;
+                        while sy < top + height {
+                            window.paint_quad(fill(
+                                Bounds {
+                                    origin: point(bounds.origin.x, px(sy)),
+                                    size: size(bounds.size.width, px(1.0)),
+                                },
+                                scan_color,
+                            ));
+                            sy += 3.0;
+                        }
+                    }
+
+                    // 6. Visual Bell subtle border/flash overlay
+                    if visual_bell_active {
+                        window.paint_quad(fill(bounds, palette.cursor.opacity(0.11)));
+                    }
+
+                    // 7. Minimal GPU Scrollbar Thumb
+                    if snap.history_size > 0 {
+                        let total_lines = (snap.history_size + snap.rows).max(1) as f32;
+                        let track_h = (f32::from(bounds.size.height) - 8.0).max(24.0);
+                        let thumb_h =
+                            ((snap.rows as f32 / total_lines) * track_h).clamp(20.0, track_h);
+                        let max_scroll = snap.history_size as f32;
+                        let ratio_from_top =
+                            ((max_scroll - snap.display_offset as f32) / max_scroll)
+                                .clamp(0.0, 1.0);
+                        let thumb_y = f32::from(bounds.origin.y)
+                            + 4.0
+                            + ratio_from_top * (track_h - thumb_h);
+                        let thumb_x =
+                            f32::from(bounds.origin.x) + f32::from(bounds.size.width) - 6.0;
+                        let alpha = if snap.display_offset > 0 { 0.55 } else { 0.22 };
+                        window.paint_quad(fill(
+                            Bounds {
+                                origin: point(px(thumb_x), px(thumb_y)),
+                                size: size(px(4.0), px(thumb_h)),
+                            },
+                            palette.foreground.opacity(alpha),
+                        ));
+                    }
+                },
             )
+            .size_full(),
+        )
     }
 }
 
-/// Probes whether `requested` is actually installed in DirectWrite / CoreText / Fontconfig;
-/// if missing (e.g. `"JetBrains Mono"` on stock Windows), automatically selects `"Cascadia Mono"`
-/// or `"Consolas"` so terminal rendering NEVER falls back to a proportional UI font.
 pub fn resolve_installed_mono_font(requested: &str, cx: &App) -> SharedString {
     let ts = cx.text_system();
     let missing_id = ts.resolve_font(&font(MISSING_FONT_PROBE));
 
-    let req_trimmed = requested.trim();
-    if !req_trimmed.is_empty() && ts.resolve_font(&font(req_trimmed.to_string())) != missing_id {
-        return req_trimmed.to_string().into();
+    // Support comma-separated font stacks like "'Sarasa Fixed SC', 'JetBrains Mono', monospace"
+    for part in requested.split(',') {
+        let cleaned = part.trim().trim_matches(|c| c == '\'' || c == '"');
+        if !cleaned.is_empty()
+            && !cleaned.eq_ignore_ascii_case("monospace")
+            && ts.resolve_font(&font(cleaned.to_string())) != missing_id
+        {
+            return cleaned.to_string().into();
+        }
     }
 
     for &candidate in MONO_FONT_CANDIDATES {
@@ -1205,44 +1791,61 @@ pub fn resolve_installed_mono_font(requested: &str, cx: &App) -> SharedString {
         .clone()
 }
 
-fn terminal_font_fallbacks() -> FontFallbacks {
+fn terminal_font_fallbacks(custom_cjk: &str) -> FontFallbacks {
+    let mut list: Vec<String> = Vec::new();
+    let trimmed = custom_cjk.trim();
+    if !trimmed.is_empty() {
+        list.push(trimmed.to_string());
+    }
     #[cfg(target_os = "windows")]
     {
-        FontFallbacks::from_fonts(vec![
-            "Microsoft YaHei UI".into(),
-            "SimSun".into(),
-            "Segoe UI Symbol".into(),
-            "Segoe UI Emoji".into(),
-        ])
+        for f in [
+            "Microsoft YaHei UI",
+            "SimSun",
+            "Segoe UI Symbol",
+            "Segoe UI Emoji",
+        ] {
+            list.push(f.into());
+        }
     }
     #[cfg(target_os = "macos")]
     {
-        FontFallbacks::from_fonts(vec![
-            "PingFang SC".into(),
-            "Apple Symbols".into(),
-            "Apple Color Emoji".into(),
-        ])
+        for f in ["PingFang SC", "Apple Symbols", "Apple Color Emoji"] {
+            list.push(f.into());
+        }
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
-        FontFallbacks::from_fonts(vec![
-            "Noto Sans CJK SC".into(),
-            "DejaVu Sans Mono".into(),
-            "Noto Color Emoji".into(),
-        ])
+        for f in ["Noto Sans CJK SC", "DejaVu Sans Mono", "Noto Color Emoji"] {
+            list.push(f.into());
+        }
     }
+    FontFallbacks::from_fonts(list)
 }
 
-fn make_terminal_font(family: SharedString, bold: bool, italic: bool) -> Font {
+fn make_terminal_font(
+    family: SharedString,
+    cjk_family: &str,
+    weight_num: u16,
+    bold: bool,
+    italic: bool,
+) -> Font {
+    let weight = if bold {
+        FontWeight::BOLD
+    } else {
+        match weight_num {
+            ..=349 => FontWeight::LIGHT,
+            350..=449 => FontWeight::NORMAL,
+            450..=549 => FontWeight::MEDIUM,
+            550..=649 => FontWeight::SEMIBOLD,
+            _ => FontWeight::BOLD,
+        }
+    };
     Font {
         family,
         features: FontFeatures::default(),
-        fallbacks: Some(terminal_font_fallbacks()),
-        weight: if bold {
-            FontWeight::BOLD
-        } else {
-            FontWeight::NORMAL
-        },
+        fallbacks: Some(terminal_font_fallbacks(cjk_family)),
+        weight,
         style: if italic {
             FontStyle::Italic
         } else {
@@ -1251,9 +1854,12 @@ fn make_terminal_font(family: SharedString, bold: bool, italic: bool) -> Font {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_text_run(
     byte_len: usize,
     family: &SharedString,
+    cjk_family: &str,
+    weight_num: u16,
     color: Hsla,
     bold: bool,
     italic: bool,
@@ -1262,7 +1868,7 @@ fn build_text_run(
 ) -> TextRun {
     TextRun {
         len: byte_len,
-        font: make_terminal_font(family.clone(), bold, italic),
+        font: make_terminal_font(family.clone(), cjk_family, weight_num, bold, italic),
         color,
         background_color: None,
         underline: underline.then_some(UnderlineStyle {
@@ -1330,7 +1936,6 @@ fn paint_rect_outline(
     t: f32,
     color: Hsla,
 ) {
-    // Top
     window.paint_quad(fill(
         Bounds {
             origin: point(px(x), px(y)),
@@ -1338,7 +1943,6 @@ fn paint_rect_outline(
         },
         color,
     ));
-    // Bottom
     window.paint_quad(fill(
         Bounds {
             origin: point(px(x), px(y + h - t)),
@@ -1346,7 +1950,6 @@ fn paint_rect_outline(
         },
         color,
     ));
-    // Left
     window.paint_quad(fill(
         Bounds {
             origin: point(px(x), px(y + t)),
@@ -1354,7 +1957,6 @@ fn paint_rect_outline(
         },
         color,
     ));
-    // Right
     window.paint_quad(fill(
         Bounds {
             origin: point(px(x + w - t), px(y + t)),
@@ -1364,8 +1966,6 @@ fn paint_rect_outline(
     ));
 }
 
-/// Hardware pixel-aligned box-drawing and block element renderer (`U+2500..=U+259F`)
-/// so TUI apps (`htop`, `btop`, `tmux`, `mc`, `dialog`) render seamless lines at any font size.
 fn paint_box_or_block_glyph(
     window: &mut Window,
     ch: char,
@@ -1400,13 +2000,10 @@ fn paint_box_or_block_glyph(
     };
 
     match ch {
-        // Horizontal & Vertical lines
         '─' | '╌' | '┄' | '┈' | '═' => hline(window, x, x + w, if ch == '═' { heavy } else { light }),
         '━' => hline(window, x, x + w, heavy),
         '│' | '╎' | '┆' | '┊' | '║' => vline(window, y, y + h, if ch == '║' { heavy } else { light }),
         '┃' => vline(window, y, y + h, heavy),
-
-        // Corners
         '┌' | '╭' | '╔' => {
             let th = if ch == '╔' { heavy } else { light };
             hline(window, mid_x, x + w, th);
@@ -1443,8 +2040,6 @@ fn paint_box_or_block_glyph(
             hline(window, x, mid_x + heavy, heavy);
             vline(window, y, mid_y + heavy, heavy);
         }
-
-        // Tees & Crosses
         '├' | '╠' => {
             let th = if ch == '╠' { heavy } else { light };
             vline(window, y, y + h, th);
@@ -1490,8 +2085,6 @@ fn paint_box_or_block_glyph(
             hline(window, x, x + w, heavy);
             vline(window, y, y + h, heavy);
         }
-
-        // Block Elements (used heavily by `btop`, `htop`, progress bars & TUI sparklines)
         '█' => window.paint_quad(fill(
             Bounds {
                 origin: point(px(x), px(y)),

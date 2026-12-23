@@ -5,18 +5,59 @@
 
 param(
     [string]$Toolchain = "+stable-x86_64-pc-windows-gnullvm",
-    [string]$Version = "0.1.0",
+    [string]$Version = "",
+    [ValidateSet("patch", "minor", "major", "none")]
+    [string]$Bump = "patch",
     [switch]$SkipCargoBuild
 )
 
 $ErrorActionPreference = "Stop"
 
-if ($Version -notmatch '^\d+\.\d+\.\d+$') {
-    throw "Invalid -Version '$Version'. Expected semantic version like '0.1.0'."
-}
-
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 Set-Location $RepoRoot
+
+$CargoTomlPath = Join-Path $RepoRoot "Cargo.toml"
+$CargoTomlRaw = [System.IO.File]::ReadAllText($CargoTomlPath, [System.Text.Encoding]::UTF8)
+$WsVerPattern = '(?ms)(\[workspace\.package\][^\[]*?^version\s*=\s*")(\d+\.\d+\.\d+)(")'
+$VerMatch = [regex]::Match($CargoTomlRaw, $WsVerPattern)
+if (-not $VerMatch.Success) {
+    throw "Could not locate [workspace.package].version in Cargo.toml"
+}
+$CurrentVersion = $VerMatch.Groups[2].Value
+
+if (-not [string]::IsNullOrWhiteSpace($Version)) {
+    if ($Version -notmatch '^\d+\.\d+\.\d+$') {
+        throw "Invalid -Version '$Version'. Expected semantic version like '0.1.1'."
+    }
+    $TargetVersion = $Version
+} elseif ($SkipCargoBuild -or $Bump -eq "none") {
+    $TargetVersion = $CurrentVersion
+} else {
+    $parts = $CurrentVersion.Split('.')
+    [int]$maj = $parts[0]
+    [int]$min = $parts[1]
+    [int]$pat = $parts[2]
+    switch ($Bump) {
+        "major" { $maj++; $min = 0; $pat = 0 }
+        "minor" { $min++; $pat = 0 }
+        default { $pat++ }
+    }
+    $TargetVersion = "$maj.$min.$pat"
+}
+
+if ($TargetVersion -ne $CurrentVersion) {
+    $UpdatedToml = [regex]::Replace(
+        $CargoTomlRaw,
+        $WsVerPattern,
+        ('${1}' + $TargetVersion + '${3}'),
+        1
+    )
+    [System.IO.File]::WriteAllText($CargoTomlPath, $UpdatedToml, (New-Object System.Text.UTF8Encoding($false)))
+    Write-Host "[0/4] Bumped workspace version: $CurrentVersion -> $TargetVersion (Cargo.toml)" -ForegroundColor Yellow
+} else {
+    Write-Host "[0/4] Using version: $TargetVersion" -ForegroundColor Yellow
+}
+$Version = $TargetVersion
 
 $DistDir = Join-Path $RepoRoot "dist"
 $StageDir = Join-Path $DistDir "_stage"

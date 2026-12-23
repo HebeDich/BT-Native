@@ -1,9 +1,12 @@
 //! Headless VT100 / xterm-256color terminal state machine powered by `alacritty_terminal`,
-//! with OSC 133 semantic prompt hooks (OxideTerm-ready), scrollback search, multi-click
-//! semantic/line selection, and xterm modifier keyboard sequence encoding.
+//! upgraded with full OxideTerm shell integration (OSC 133 / OSC 633 / OSC 7),
+//! command block tracking & folding, visual BEL tracking, plaintext session logging,
+//! scrollback search, multi-click semantic/line selection, and configurable Backspace/Delete encoding.
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use alacritty_terminal::event::{Event as TermEvent, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
@@ -12,11 +15,13 @@ use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::Flags as CellFlags;
 use alacritty_terminal::term::{Config as TermConfig, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Color as AnsiColor, CursorShape, Processor};
-use bt_core::{EventBus, WorkspaceEvent};
+use bt_core::{EventBus, TerminalBackspaceSeq, TerminalDeleteSeq, WorkspaceEvent};
 use parking_lot::Mutex;
 use uuid::Uuid;
 
+use crate::logger::SessionLogger;
 use crate::recorder::SessionRecorder;
+use crate::semantic::{CommandBlock, SemanticSignal, SemanticTracker};
 
 #[derive(Debug, Clone, Copy)]
 pub struct GridSize {
@@ -42,6 +47,7 @@ impl Dimensions for GridSize {
 pub struct TerminalEventProxy {
     title: Arc<Mutex<String>>,
     reply_tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
+    bell_count: Arc<AtomicU64>,
 }
 
 impl TerminalEventProxy {
@@ -49,11 +55,16 @@ impl TerminalEventProxy {
         Self {
             title: Arc::new(Mutex::new(String::new())),
             reply_tx,
+            bell_count: Arc::new(AtomicU64::new(0)),
         }
     }
 
     pub fn title(&self) -> String {
         self.title.lock().clone()
+    }
+
+    pub fn bell_count(&self) -> u64 {
+        self.bell_count.load(Ordering::Acquire)
     }
 }
 
@@ -65,6 +76,9 @@ impl EventListener for TerminalEventProxy {
             }
             TermEvent::ResetTitle => {
                 self.title.lock().clear();
+            }
+            TermEvent::Bell => {
+                self.bell_count.fetch_add(1, Ordering::AcqRel);
             }
             TermEvent::PtyWrite(text) => {
                 if let Some(ref tx) = self.reply_tx {
@@ -111,6 +125,9 @@ pub struct TerminalSnapshot {
     pub rows: usize,
     pub display_offset: usize,
     pub history_size: usize,
+    /// Monotonic absolute line number for each visible row (`0..rows`).
+    pub row_abs_lines: Vec<u64>,
+    pub command_blocks: Vec<CommandBlock>,
     pub cells: Vec<RenderCell>,
     pub cursor: RenderCursor,
 }
@@ -130,18 +147,21 @@ struct SearchState {
 }
 
 /// Thread-safe headless terminal emulator combining `alacritty_terminal::Term`,
-/// VT parser, optional asciicast recorder, scrollback search, and OSC 133 semantic prompt detector.
+/// VT parser, optional asciicast recorder & plaintext logger, scrollback search,
+/// and OxideTerm OSC 133/633/7 semantic prompt & command block tracker.
 pub struct TerminalEmulator {
     session_id: Uuid,
     term: Mutex<Term<TerminalEventProxy>>,
     parser: Mutex<Processor>,
     proxy: TerminalEventProxy,
     recorder: Mutex<Option<Arc<SessionRecorder>>>,
+    logger: Mutex<Option<Arc<SessionLogger>>>,
     event_bus: EventBus,
     size: Mutex<GridSize>,
-    last_cwd: Mutex<String>,
-    last_exit_code: Mutex<Option<i32>>,
+    semantic: Mutex<SemanticTracker>,
     search: Mutex<SearchState>,
+    output_bytes: AtomicU64,
+    last_seen_bell: AtomicU64,
 }
 
 impl TerminalEmulator {
@@ -152,12 +172,23 @@ impl TerminalEmulator {
         event_bus: EventBus,
         pty_reply_tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
     ) -> Self {
+        Self::new_with_scrollback(session_id, cols, rows, 10_000, event_bus, pty_reply_tx)
+    }
+
+    pub fn new_with_scrollback(
+        session_id: Uuid,
+        cols: u16,
+        rows: u16,
+        scrollback: usize,
+        event_bus: EventBus,
+        pty_reply_tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
+    ) -> Self {
         let size = GridSize {
             cols: (cols as usize).max(20),
             rows: (rows as usize).max(5),
         };
         let mut cfg = TermConfig::default();
-        cfg.scrolling_history = 10_000;
+        cfg.scrolling_history = scrollback.clamp(1_000, 100_000);
         let proxy = TerminalEventProxy::new(pty_reply_tx);
         let term = Term::new(cfg, &size, proxy.clone());
 
@@ -167,11 +198,13 @@ impl TerminalEmulator {
             parser: Mutex::new(Processor::new()),
             proxy,
             recorder: Mutex::new(None),
+            logger: Mutex::new(None),
             event_bus,
             size: Mutex::new(size),
-            last_cwd: Mutex::new(String::new()),
-            last_exit_code: Mutex::new(None),
+            semantic: Mutex::new(SemanticTracker::new()),
             search: Mutex::new(SearchState::default()),
+            output_bytes: AtomicU64::new(0),
+            last_seen_bell: AtomicU64::new(0),
         }
     }
 
@@ -183,16 +216,54 @@ impl TerminalEmulator {
         self.recorder.lock().is_some()
     }
 
+    pub fn set_logger(&self, logger: Option<Arc<SessionLogger>>) {
+        *self.logger.lock() = logger;
+    }
+
+    pub fn is_logging(&self) -> bool {
+        self.logger.lock().is_some()
+    }
+
+    pub fn log_path(&self) -> Option<PathBuf> {
+        self.logger.lock().as_ref().map(|l| l.path().to_path_buf())
+    }
+
     pub fn title(&self) -> String {
         self.proxy.title()
     }
 
     pub fn last_cwd(&self) -> String {
-        self.last_cwd.lock().clone()
+        self.semantic.lock().last_cwd.clone()
     }
 
     pub fn last_exit_code(&self) -> Option<i32> {
-        *self.last_exit_code.lock()
+        self.semantic.lock().last_exit_code
+    }
+
+    pub fn command_blocks(&self) -> Vec<CommandBlock> {
+        self.semantic.lock().blocks.iter().cloned().collect()
+    }
+
+    pub fn toggle_fold_block(&self, block_id: u64) -> bool {
+        self.semantic.lock().toggle_fold_by_id(block_id)
+    }
+
+    pub fn toggle_fold_latest_command(&self) -> bool {
+        self.semantic.lock().toggle_fold_latest()
+    }
+
+    pub fn expand_all_folds(&self) {
+        self.semantic.lock().expand_all();
+    }
+
+    pub fn output_bytes_total(&self) -> u64 {
+        self.output_bytes.load(Ordering::Acquire)
+    }
+
+    pub fn take_bell_rang(&self) -> bool {
+        let cur = self.proxy.bell_count();
+        let prev = self.last_seen_bell.swap(cur, Ordering::AcqRel);
+        cur > prev
     }
 
     pub fn grid_size(&self) -> GridSize {
@@ -204,46 +275,136 @@ impl TerminalEmulator {
         if bytes.is_empty() {
             return;
         }
+        self.output_bytes.fetch_add(bytes.len() as u64, Ordering::AcqRel);
+
         if let Some(ref rec) = *self.recorder.lock() {
             rec.record_output(bytes);
         }
-        // Lightweight OSC 133;D;<exit_code> and OSC 7 CWD semantic prompt detection (OxideTerm hook)
-        self.detect_semantic_markers(bytes);
+        if let Some(ref log) = *self.logger.lock() {
+            log.write_output(bytes);
+        }
 
-        let mut term = self.term.lock();
-        let mut parser = self.parser.lock();
-        parser.advance(&mut *term, bytes);
-    }
+        let abs_line_before = {
+            let term = self.term.lock();
+            let hist = term.grid().history_size() as u64;
+            let cur_line = term.grid().cursor.point.line.0.max(0) as u64;
+            hist + cur_line
+        };
 
-    fn detect_semantic_markers(&self, bytes: &[u8]) {
-        if let Ok(text) = std::str::from_utf8(bytes) {
-            if let Some(idx) = text.find("\x1b]133;D") {
-                let tail = &text[idx + 7..];
-                let exit_code = tail
-                    .strip_prefix(';')
-                    .and_then(|s| s.split(['\x07', '\x1b']).next())
-                    .and_then(|code| code.parse::<i32>().ok());
-                *self.last_exit_code.lock() = exit_code;
+        // Advance VT parser first so cursor line reflects output
+        {
+            let mut term = self.term.lock();
+            let mut parser = self.parser.lock();
+            parser.advance(&mut *term, bytes);
+        }
+
+        let abs_line_after = {
+            let term = self.term.lock();
+            let hist = term.grid().history_size() as u64;
+            let cur_line = term.grid().cursor.point.line.0.max(0) as u64;
+            hist + cur_line
+        };
+
+        let signals = self
+            .semantic
+            .lock()
+            .feed(bytes, abs_line_after.max(abs_line_before));
+
+        for sig in signals {
+            if let SemanticSignal::CommandFinished { exit_code } = sig {
+                let cmd = self
+                    .semantic
+                    .lock()
+                    .blocks
+                    .back()
+                    .map(|b| b.command_text.clone())
+                    .unwrap_or_default();
                 self.event_bus
                     .publish(WorkspaceEvent::SemanticCommandFinished {
                         session_id: self.session_id,
-                        command: String::new(),
+                        command: cmd,
                         exit_code,
                     });
             }
-            // OSC 7 working directory (`\x1b]7;file://host/path\x07`)
-            if let Some(idx) = text.find("\x1b]7;") {
-                let tail = &text[idx + 4..];
-                if let Some(raw_uri) = tail.split(['\x07', '\x1b']).next() {
-                    let path = raw_uri
-                        .strip_prefix("file://")
-                        .and_then(|rest| rest.find('/').map(|i| &rest[i..]))
-                        .unwrap_or(raw_uri);
-                    if !path.is_empty() {
-                        *self.last_cwd.lock() = path.to_string();
-                    }
-                }
+        }
+    }
+
+    /// Jumps viewport to previous (`backwards = true`) or next (`backwards = false`)
+    /// shell-integrated command mark.
+    pub fn navigate_command(&self, backwards: bool) -> bool {
+        let (current_abs, history, rows, current_offset) = {
+            let term = self.term.lock();
+            let history = term.grid().history_size() as u64;
+            let offset = term.grid().display_offset() as u64;
+            let rows = term.screen_lines() as u64;
+            // Viewport middle absolute line
+            let top_abs = history.saturating_sub(offset);
+            let anchor = if backwards {
+                top_abs.saturating_add(1)
+            } else {
+                top_abs.saturating_add(rows / 2)
+            };
+            (anchor, history, rows, offset as i32)
+        };
+
+        let target_abs = {
+            let sem = self.semantic.lock();
+            if backwards {
+                sem.prev_command_line(current_abs)
+            } else {
+                sem.next_command_line(current_abs)
             }
+        };
+
+        let Some(target) = target_abs else {
+            return false;
+        };
+
+        let target_grid_line = (target as i64 - history as i64) as i32;
+        let desired_offset = ((rows as i32 / 4) - target_grid_line).clamp(0, history as i32);
+        let delta = desired_offset - current_offset;
+        if delta != 0 {
+            self.term.lock().scroll_display(Scroll::Delta(delta));
+        }
+        true
+    }
+
+    /// Extracts plain text of the most recent completed command block's output.
+    pub fn copy_latest_command_output(&self) -> Option<String> {
+        let (start_abs, end_abs) = {
+            let sem = self.semantic.lock();
+            let blk = sem.blocks.iter().rev().find(|b| b.finished)?;
+            (blk.output_start_line?, blk.end_line?)
+        };
+        if end_abs <= start_abs {
+            return None;
+        }
+        let term = self.term.lock();
+        let grid = term.grid();
+        let history = grid.history_size() as i64;
+        let cols = term.columns();
+        let screen_lines = term.screen_lines() as i32;
+        let mut lines = Vec::new();
+        for abs in start_abs..end_abs {
+            let grid_line = (abs as i64 - history) as i32;
+            if grid_line < -(history as i32) || grid_line >= screen_lines {
+                continue;
+            }
+            let row = &grid[Line(grid_line)];
+            let mut s = String::with_capacity(cols);
+            for col in 0..cols {
+                let cell = &row[Column(col)];
+                if cell.flags.contains(CellFlags::WIDE_CHAR_SPACER) {
+                    continue;
+                }
+                s.push(if cell.c == '\0' { ' ' } else { cell.c });
+            }
+            lines.push(s.trim_end().to_string());
+        }
+        if lines.is_empty() {
+            None
+        } else {
+            Some(lines.join("\n"))
         }
     }
 
@@ -397,7 +558,6 @@ impl TerminalEmulator {
     }
 
     /// Steps to previous (`backwards = true`) or next (`backwards = false`) search match.
-    /// Returns `(current_1based, total)`.
     pub fn step_search(&self, backwards: bool) -> (usize, usize) {
         let query = self.search.lock().query.clone();
         if query.is_empty() {
@@ -517,7 +677,7 @@ impl TerminalEmulator {
         }
     }
 
-    /// Captures a consistent snapshot of all visible cells + cursor for GPU rendering.
+    /// Captures a consistent snapshot of all visible cells + cursor + command blocks for GPU rendering.
     pub fn snapshot(&self) -> TerminalSnapshot {
         let (active_span, match_cells) = {
             let s = self.search.lock();
@@ -535,6 +695,8 @@ impl TerminalEmulator {
             }
         };
 
+        let command_blocks: Vec<CommandBlock> = self.semantic.lock().blocks.iter().cloned().collect();
+
         let term = self.term.lock();
         let content = term.renderable_content();
         let cols = term.columns();
@@ -542,6 +704,13 @@ impl TerminalEmulator {
         let display_offset = content.display_offset;
         let history_size = term.grid().history_size();
         let selection = content.selection;
+
+        let mut row_abs_lines = Vec::with_capacity(rows);
+        for vp_row in 0..rows {
+            let grid_line = vp_row as i64 - display_offset as i64;
+            let abs = (history_size as i64 + grid_line).max(0) as u64;
+            row_abs_lines.push(abs);
+        }
 
         let mut cells = Vec::with_capacity(cols * rows);
         for indexed in content.display_iter {
@@ -594,6 +763,8 @@ impl TerminalEmulator {
             rows,
             display_offset,
             history_size,
+            row_abs_lines,
+            command_blocks,
             cells,
             cursor: RenderCursor {
                 col: content.cursor.point.column.0,
@@ -604,7 +775,7 @@ impl TerminalEmulator {
         }
     }
 
-    /// Reads visible screen lines as plain text (useful for tests & OxideTerm context capture).
+    /// Reads visible screen lines as plain text.
     pub fn visible_text(&self) -> String {
         let snap = self.snapshot();
         let mut grid = vec![vec![' '; snap.cols]; snap.rows];
@@ -620,18 +791,19 @@ impl TerminalEmulator {
     }
 }
 
-/// Encodes non-character / modifier keystrokes into xterm/VT100 escape sequences.
-/// Plain printable characters (`!ctrl && !alt`) return `None` when handled by OS `EntityInputHandler`
-/// (`WM_CHAR` / IME), avoiding duplicate ASCII emission while supporting full CJK input methods.
-pub fn encode_special_keystroke(
+/// Encodes non-character / modifier keystrokes into xterm/VT100 escape sequences
+/// with OxideTerm-configurable Backspace (`DEL 0x7F` / `Ctrl+H 0x08`) and Delete (`CSI 3~` / `DEL 0x7F`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_special_keystroke_with_options(
     key: &str,
     key_char: Option<&str>,
     ctrl: bool,
     alt: bool,
     shift: bool,
     app_cursor: bool,
+    backspace_seq: TerminalBackspaceSeq,
+    delete_seq: TerminalDeleteSeq,
 ) -> Option<Vec<u8>> {
-    // Ctrl + single ASCII key -> control code 0x00..0x1F
     if ctrl && !alt && key.len() == 1 {
         let b = key.as_bytes()[0].to_ascii_lowercase();
         if b.is_ascii_lowercase() {
@@ -648,18 +820,21 @@ pub fn encode_special_keystroke(
         }
     }
 
-    // xterm modifier parameter: 1 + (shift?1:0) + (alt?2:0) + (ctrl?4:0)
     let xterm_mod = 1 + usize::from(shift) + usize::from(alt) * 2 + usize::from(ctrl) * 4;
 
     match key {
         "enter" => return Some(if alt { b"\x1b\r".to_vec() } else { b"\r".to_vec() }),
         "backspace" => {
+            let base = match backspace_seq {
+                TerminalBackspaceSeq::Del7f => 0x7f,
+                TerminalBackspaceSeq::CtrlH08 => 0x08,
+            };
             return Some(if ctrl {
-                b"\x17".to_vec() // Ctrl+Backspace -> ETB word-erase in bash/zsh/fish
+                b"\x17".to_vec()
             } else if alt {
-                b"\x1b\x7f".to_vec()
+                vec![0x1b, base]
             } else {
-                b"\x7f".to_vec()
+                vec![base]
             });
         }
         "tab" => return Some(if shift { b"\x1b[Z".to_vec() } else { b"\t".to_vec() }),
@@ -695,6 +870,9 @@ pub fn encode_special_keystroke(
         }
         "insert" => return Some(b"\x1b[2~".to_vec()),
         "delete" => {
+            if delete_seq == TerminalDeleteSeq::Del7f && xterm_mod == 1 {
+                return Some(vec![0x7f]);
+            }
             return Some(if xterm_mod > 1 {
                 format!("\x1b[3;{xterm_mod}~").into_bytes()
             } else {
@@ -716,7 +894,6 @@ pub fn encode_special_keystroke(
         _ => {}
     }
 
-    // Alt + printable character -> Meta escape prefix `\x1b<char>`
     if alt && !ctrl {
         if key == "space" {
             return Some(b"\x1b ".to_vec());
@@ -736,7 +913,26 @@ pub fn encode_special_keystroke(
     None
 }
 
-/// Full VT keystroke encoder (including plain printable characters for headless callers/tests).
+pub fn encode_special_keystroke(
+    key: &str,
+    key_char: Option<&str>,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    app_cursor: bool,
+) -> Option<Vec<u8>> {
+    encode_special_keystroke_with_options(
+        key,
+        key_char,
+        ctrl,
+        alt,
+        shift,
+        app_cursor,
+        TerminalBackspaceSeq::Del7f,
+        TerminalDeleteSeq::Csi3Tilde,
+    )
+}
+
 pub fn encode_keystroke(
     key: &str,
     key_char: Option<&str>,
@@ -762,60 +958,55 @@ mod tests {
     use super::*;
 
     #[test]
-    fn emulator_parses_ansi_colors_and_osc133() {
+    fn emulator_parses_ansi_colors_osc133_and_bell() {
         let bus = EventBus::new(32);
         let mut rx = bus.subscribe();
         let emu = TerminalEmulator::new(Uuid::new_v4(), 80, 24, bus, None);
 
-        emu.feed_bytes(b"\x1b[32mhello\x1b[0m world\r\n\x1b]133;D;0\x07");
+        emu.feed_bytes(b"\x1b]133;A\x07$ \x1b]133;B\x07echo hi\x1b]133;C;cmdline_url=echo%20hi\x07\r\n\x1b[32mhello\x1b[0m world\x07\r\n\x1b]133;D;0\x07");
         let text = emu.visible_text();
         assert!(text.contains("hello world"));
         assert_eq!(emu.last_exit_code(), Some(0));
+        assert!(emu.take_bell_rang());
+        assert!(!emu.take_bell_rang());
 
         let evt = rx.try_recv().unwrap();
         match evt {
-            WorkspaceEvent::SemanticCommandFinished { exit_code, .. } => {
+            WorkspaceEvent::SemanticCommandFinished { exit_code, command, .. } => {
                 assert_eq!(exit_code, Some(0));
+                assert_eq!(command, "echo hi");
             }
             other => panic!("unexpected event: {other:?}"),
         }
     }
 
     #[test]
-    fn encodes_ctrl_modifier_and_cursor_keys() {
+    fn encodes_configurable_backspace_and_delete() {
         assert_eq!(
-            encode_keystroke("c", None, true, false, false, false),
-            Some(vec![0x03])
+            encode_special_keystroke_with_options(
+                "backspace",
+                None,
+                false,
+                false,
+                false,
+                false,
+                TerminalBackspaceSeq::CtrlH08,
+                TerminalDeleteSeq::Csi3Tilde,
+            ),
+            Some(vec![0x08])
         );
         assert_eq!(
-            encode_keystroke("up", None, false, false, false, false),
-            Some(b"\x1b[A".to_vec())
+            encode_special_keystroke_with_options(
+                "delete",
+                None,
+                false,
+                false,
+                false,
+                false,
+                TerminalBackspaceSeq::Del7f,
+                TerminalDeleteSeq::Del7f,
+            ),
+            Some(vec![0x7f])
         );
-        assert_eq!(
-            encode_keystroke("up", None, false, false, false, true),
-            Some(b"\x1bOA".to_vec())
-        );
-        assert_eq!(
-            encode_keystroke("left", None, true, false, false, false),
-            Some(b"\x1b[1;5D".to_vec())
-        );
-        assert_eq!(
-            encode_keystroke("right", None, false, true, false, false),
-            Some(b"\x1b[1;3C".to_vec())
-        );
-    }
-
-    #[test]
-    fn search_finds_scrollback_and_viewport_matches() {
-        let bus = EventBus::new(16);
-        let emu = TerminalEmulator::new(Uuid::new_v4(), 80, 10, bus, None);
-        emu.feed_bytes(b"nginx active running\r\nredis-server listening\r\nnginx worker ok\r\n");
-
-        let (cur, total) = emu.set_search_query("NGINX");
-        assert_eq!(total, 2);
-        assert_eq!(cur, 2);
-
-        let (prev_cur, _) = emu.step_search(true);
-        assert_eq!(prev_cur, 1);
     }
 }

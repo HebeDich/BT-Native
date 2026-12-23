@@ -96,17 +96,22 @@ impl MainWorkspace {
                 .into_any_element();
         };
 
-        let (tab_id, current_path, entries, users, status_msg, has_sftp) = match &self.tabs[tab_idx] {
-            WorkspaceTab::Terminal(t) => (
-                t.id,
-                t.sftp_path.clone(),
-                t.sftp_entries.clone(),
-                t.sftp_users.clone(),
-                t.sftp_status.clone(),
-                t.sftp.is_some(),
-            ),
-            _ => return div().into_any_element(),
-        };
+        let (tab_id, ssh_id, current_path, entries, users, status_msg, has_sftp) =
+            match &self.tabs[tab_idx] {
+                WorkspaceTab::Terminal(t) => match t.active_pane() {
+                    Some(p) => (
+                        t.id,
+                        p.ssh_id,
+                        p.sftp_path.clone(),
+                        p.sftp_entries.clone(),
+                        p.sftp_users.clone(),
+                        p.sftp_status.clone(),
+                        p.sftp.is_some(),
+                    ),
+                    None => return div().into_any_element(),
+                },
+                _ => return div().into_any_element(),
+            };
 
         let parent_path = {
             let trimmed = current_path.trim_end_matches('/');
@@ -184,6 +189,25 @@ impl MainWorkspace {
                             .on_click(move |_, _, _| {
                                 let _ = open::that(&dl_dir);
                             }),
+                    )
+                    .child(
+                        Button::new("sftp-open-ide")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Code)
+                            .tooltip("在 Mini IDE 中打开此目录")
+                            .on_click(cx.listener({
+                                let ide_dir = current_path.clone();
+                                move |this, _, window, cx| {
+                                    this.open_mini_ide_for_host(
+                                        ssh_id,
+                                        Some(ide_dir.clone()),
+                                        Some(tab_id),
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            })),
                     )
                     .child(
                         Button::new("sftp-refresh")
@@ -491,7 +515,7 @@ impl MainWorkspace {
         };
 
         let (tab_id, telemetry) = match &self.tabs[tab_idx] {
-            WorkspaceTab::Terminal(t) => (t.id, t.telemetry.clone()),
+            WorkspaceTab::Terminal(t) => (t.id, t.active_pane().and_then(|p| p.telemetry.clone())),
             _ => return div().into_any_element(),
         };
 
@@ -715,8 +739,6 @@ impl MainWorkspace {
                     .child(
                         v_flex().gap_1p5().children(shells.into_iter().map(|s| {
                             let sid = s.shell_id;
-                            let cmd_single = s.content.clone();
-                            let cmd_all = s.content.clone();
                             let s_edit = s.clone();
                             v_flex()
                                 .p_2()
@@ -744,13 +766,16 @@ impl MainWorkspace {
                                                         .primary()
                                                         .xsmall()
                                                         .icon(IconName::Play)
-                                                        .tooltip("发送到当前活跃终端")
-                                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                                            this.send_snippet_to_active_terminal(
-                                                                sid,
-                                                                &cmd_single,
-                                                                cx,
-                                                            );
+                                                        .tooltip("发送到当前活跃终端 (支持 {{param.name}} 参数模板)")
+                                                        .on_click(cx.listener({
+                                                            let s_run = s.clone();
+                                                            move |this, _, window, cx| {
+                                                                if let Some(aid) = this.active_tab_id {
+                                                                    this.trigger_quick_command(
+                                                                        aid, &s_run, false, window, cx,
+                                                                    );
+                                                                }
+                                                            }
                                                         })),
                                                 )
                                                 .child(
@@ -759,12 +784,15 @@ impl MainWorkspace {
                                                         .xsmall()
                                                         .icon(IconName::Layers)
                                                         .tooltip("广播到全部已打开的 SSH 终端 (OxideTerm)")
-                                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                                            this.broadcast_snippet_to_all_terminals(
-                                                                sid,
-                                                                &cmd_all,
-                                                                cx,
-                                                            );
+                                                        .on_click(cx.listener({
+                                                            let s_bcast = s.clone();
+                                                            move |this, _, window, cx| {
+                                                                if let Some(aid) = this.active_tab_id {
+                                                                    this.trigger_quick_command(
+                                                                        aid, &s_bcast, true, window, cx,
+                                                                    );
+                                                                }
+                                                            }
                                                         })),
                                                 )
                                                 .child(
@@ -815,7 +843,10 @@ impl MainWorkspace {
         };
 
         let (tab_id, is_recording) = match &self.tabs[tab_idx] {
-            WorkspaceTab::Terminal(t) => (t.id, t.recorder.is_some()),
+            WorkspaceTab::Terminal(t) => (
+                t.id,
+                t.active_pane().is_some_and(|p| p.recorder.is_some()),
+            ),
             _ => return div().into_any_element(),
         };
 

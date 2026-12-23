@@ -1,7 +1,10 @@
 pub mod batch_view;
+pub mod command_palette;
 pub mod lock_screen;
+pub mod mini_ide;
 pub mod panel_manager;
 pub mod proxies_view;
 pub mod right_rail;
 pub mod settings_view;
 pub mod ssh_sidebar;
+pub mod terminal_stage;
