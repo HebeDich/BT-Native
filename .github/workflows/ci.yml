@@ -14,9 +14,32 @@ jobs:
     name: Build & Test (Windows MSVC)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Setup MSVC developer environment (rc.exe & Windows SDK)
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vsPath) { throw "Visual Studio Build Tools with C++ x64 workload not found." }
+          $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
+          if (-not (Test-Path $vcvars)) { throw "vcvars64.bat not found at $vcvars" }
+          $before = @{}
+          Get-ChildItem Env: | ForEach-Object { $before[$_.Name.ToUpperInvariant()] = $_.Value }
+          $dump = cmd /s /c "`"$vcvars`" >nul && set"
+          if ($LASTEXITCODE -ne 0) { throw "vcvars64.bat exited with code $LASTEXITCODE" }
+          foreach ($line in $dump) {
+            $idx = $line.IndexOf('=')
+            if ($idx -le 0) { continue }
+            $k = $line.Substring(0, $idx)
+            $v = $line.Substring($idx + 1)
+            $ku = $k.ToUpperInvariant()
+            if ($ku -eq "PATH") {
+              $v -split ';' | Where-Object { $_ -and (Test-Path $_) } | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            } elseif (-not $before.ContainsKey($ku) -or $before[$ku] -ne $v) {
+              "$k=$v" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            }
+          }
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -35,7 +58,7 @@ jobs:
     name: Test Core & Proxy (Linux)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
 

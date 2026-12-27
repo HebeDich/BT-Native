@@ -12,10 +12,10 @@ on:
         required: false
         default: ""
       publish_release:
-        description: "Publish a GitHub Release with the built packages"
+        description: "Publish or update GitHub Release with the built packages"
         type: boolean
         required: false
-        default: false
+        default: true
       prerelease:
         description: "Mark GitHub Release as a prerelease"
         type: boolean
@@ -41,7 +41,7 @@ jobs:
       tag: ${{ steps.resolve_version.outputs.tag }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Resolve client version
         id: resolve_version
@@ -92,10 +92,32 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup MSVC developer environment (rc.exe & Windows SDK)
-        uses: ilammy/msvc-dev-cmd@v1
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vsPath) { throw "Visual Studio Build Tools with C++ x64 workload not found." }
+          $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
+          if (-not (Test-Path $vcvars)) { throw "vcvars64.bat not found at $vcvars" }
+          $before = @{}
+          Get-ChildItem Env: | ForEach-Object { $before[$_.Name.ToUpperInvariant()] = $_.Value }
+          $dump = cmd /s /c "`"$vcvars`" >nul && set"
+          if ($LASTEXITCODE -ne 0) { throw "vcvars64.bat exited with code $LASTEXITCODE" }
+          foreach ($line in $dump) {
+            $idx = $line.IndexOf('=')
+            if ($idx -le 0) { continue }
+            $k = $line.Substring(0, $idx)
+            $v = $line.Substring($idx + 1)
+            $ku = $k.ToUpperInvariant()
+            if ($ku -eq "PATH") {
+              $v -split ';' | Where-Object { $_ -and (Test-Path $_) } | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            } elseif (-not $before.ContainsKey($ku) -or $before[$ku] -ne $v) {
+              "$k=$v" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            }
+          }
 
       - name: Setup Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -131,7 +153,7 @@ jobs:
           Get-Content "dist/SHA256SUMS.txt"
 
       - name: Upload Windows x64 build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: BT-Native-Windows-x64-v${{ needs.prepare.outputs.version }}
           path: |
@@ -147,16 +169,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-14
+          - runner: macos-15
             target: aarch64-apple-darwin
             arch_label: arm64
-          - runner: macos-13
+          - runner: macos-15
             target: x86_64-apple-darwin
             arch_label: x64
     runs-on: ${{ matrix.runner }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -187,7 +209,7 @@ jobs:
           ls -lh "dist/BT-Native-macOS-v${VER}-${ARCH}.tar.gz"
 
       - name: Upload macOS build artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: BT-Native-macOS-${{ matrix.arch_label }}-v${{ needs.prepare.outputs.version }}
           path: dist/BT-Native-macOS-v${{ needs.prepare.outputs.version }}-${{ matrix.arch_label }}.tar.gz
@@ -200,7 +222,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Linux GUI & WebKitGTK system dependencies
         run: |
@@ -246,7 +268,7 @@ jobs:
           ls -lh "dist/BT-Native-Linux-v${VER}-x64.tar.gz"
 
       - name: Upload Linux x64 build artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: BT-Native-Linux-x64-v${{ needs.prepare.outputs.version }}
           path: dist/BT-Native-Linux-v${{ needs.prepare.outputs.version }}-x64.tar.gz
@@ -260,7 +282,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Download all built client artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: release-assets
           merge-multiple: true
@@ -276,17 +298,18 @@ jobs:
           cat SHA256SUMS.txt
 
       - name: Upload unified client release bundle artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: BT-Native-Client-Bundle-v${{ needs.prepare.outputs.version }}
           path: release-assets/*
           retention-days: 30
 
       - name: Create or update GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true)
-        uses: softprops/action-gh-release@v2
+        if: github.event_name != 'workflow_dispatch' || inputs.publish_release == true
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.prepare.outputs.tag }}
+          target_commitish: ${{ github.sha }}
           name: BT-Native ${{ needs.prepare.outputs.tag }}
           prerelease: ${{ inputs.prerelease == true }}
           generate_release_notes: true
