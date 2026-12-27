@@ -98,7 +98,7 @@ jobs:
         shell: pwsh
         run: |
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $vsPath = & $vswhere -latest -products * -prerelease -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           if (-not $vsPath) { throw "Visual Studio Build Tools with C++ x64 workload not found." }
           $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
           if (-not (Test-Path $vcvars)) { throw "vcvars64.bat not found at $vcvars" }
@@ -113,7 +113,21 @@ jobs:
             $v = $line.Substring($idx + 1)
             $ku = $k.ToUpperInvariant()
             if ($ku -eq "PATH") {
-              $v -split ';' | Where-Object { $_ -and (Test-Path $_) } | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+              # Only prepend MSVC/Windows SDK directories added by vcvars64 so MSVC link.exe
+              # shadows Git's /usr/bin/link.exe instead of letting Git's link.exe stay ahead.
+              $oldPath = if ($before.ContainsKey("PATH")) { $before["PATH"] } else { "" }
+              $oldSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+              foreach ($p in ($oldPath -split ';')) { if ($p) { [void]$oldSet.Add($p.TrimEnd('\')) } }
+              $newEntries = @()
+              foreach ($p in ($v -split ';')) {
+                if ($p -and (Test-Path $p) -and -not $oldSet.Contains($p.TrimEnd('\'))) {
+                  $newEntries += $p
+                  [void]$oldSet.Add($p.TrimEnd('\'))
+                }
+              }
+              if ($newEntries.Count -gt 0) {
+                $newEntries | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+              }
             } elseif (-not $before.ContainsKey($ku) -or $before[$ku] -ne $v) {
               "$k=$v" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
             }
@@ -163,56 +177,53 @@ jobs:
           if-no-files-found: error
 
   build-macos:
-    name: Build macOS Client (${{ matrix.arch_label }})
+    name: Build macOS Client (arm64 & x64)
     needs: [prepare]
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: macos-15
-            target: aarch64-apple-darwin
-            arch_label: arm64
-          - runner: macos-15
-            target: x86_64-apple-darwin
-            arch_label: x64
-    runs-on: ${{ matrix.runner }}
+    runs-on: macos-15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Setup Rust stable toolchain
+      - name: Setup Rust stable toolchain (arm64 & x64 targets)
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
 
       - name: Restore Cargo cache
         uses: Swatinem/rust-cache@v2
         with:
-          key: macos-${{ matrix.arch_label }}-release
+          key: macos-universal-release
 
-      - name: Build release binary
-        run: cargo build --release -p bt-app --target ${{ matrix.target }}
+      - name: Build macOS arm64 & x64 release binaries
+        run: |
+          cargo build --release -p bt-app --target aarch64-apple-darwin
+          cargo build --release -p bt-app --target x86_64-apple-darwin
 
-      - name: Package macOS tar.gz
+      - name: Package macOS tar.gz archives
         shell: bash
         env:
           VER: ${{ needs.prepare.outputs.version }}
-          TARGET: ${{ matrix.target }}
-          ARCH: ${{ matrix.arch_label }}
         run: |
           set -euo pipefail
-          mkdir -p dist/stage-macos/BT-Native
-          cp "target/${TARGET}/release/bt-app" dist/stage-macos/BT-Native/BT-Native
-          chmod +x dist/stage-macos/BT-Native/BT-Native
-          cp LICENSE README.md README.zh-CN.md dist/stage-macos/BT-Native/
-          tar -czf "dist/BT-Native-macOS-v${VER}-${ARCH}.tar.gz" -C dist/stage-macos BT-Native
-          ls -lh "dist/BT-Native-macOS-v${VER}-${ARCH}.tar.gz"
+          for pair in "aarch64-apple-darwin:arm64" "x86_64-apple-darwin:x64"; do
+            TARGET="${pair%%:*}"
+            ARCH="${pair##*:}"
+            STAGE="dist/stage-macos-${ARCH}/BT-Native"
+            mkdir -p "$STAGE"
+            cp "target/${TARGET}/release/bt-app" "${STAGE}/BT-Native"
+            chmod +x "${STAGE}/BT-Native"
+            cp LICENSE README.md README.zh-CN.md "${STAGE}/"
+            tar -czf "dist/BT-Native-macOS-v${VER}-${ARCH}.tar.gz" -C "dist/stage-macos-${ARCH}" BT-Native
+            ls -lh "dist/BT-Native-macOS-v${VER}-${ARCH}.tar.gz"
+          done
 
-      - name: Upload macOS build artifact
+      - name: Upload macOS build artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: BT-Native-macOS-${{ matrix.arch_label }}-v${{ needs.prepare.outputs.version }}
-          path: dist/BT-Native-macOS-v${{ needs.prepare.outputs.version }}-${{ matrix.arch_label }}.tar.gz
+          name: BT-Native-macOS-v${{ needs.prepare.outputs.version }}
+          path: |
+            dist/BT-Native-macOS-v${{ needs.prepare.outputs.version }}-arm64.tar.gz
+            dist/BT-Native-macOS-v${{ needs.prepare.outputs.version }}-x64.tar.gz
           retention-days: 30
           if-no-files-found: error
 
