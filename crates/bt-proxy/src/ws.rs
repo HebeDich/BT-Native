@@ -1,7 +1,8 @@
 //! Bidirectional WebSocket proxy forwarding between the local WebView (`ws://127.0.0.1:<port>/...`)
 //! and the remote BT-Panel (`ws://` or self-signed `wss://`), with optional HTTP/SOCKS5 proxy tunneling.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use axum::extract::ws::{Message as AxumMsg, WebSocket};
 use bt_core::models::ProxyInfo;
@@ -65,34 +66,40 @@ impl ServerCertVerifier for AcceptAnyCertVerifier {
     }
 }
 
+static INSECURE_RUSTLS_CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+
 #[allow(deprecated)]
 fn insecure_rustls_connector() -> Connector {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let cfg = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .expect("valid default TLS versions")
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(AcceptAnyCertVerifier))
-        .with_no_client_auth();
-    Connector::Rustls(Arc::new(cfg))
+    let cfg = INSECURE_RUSTLS_CONFIG
+        .get_or_init(|| {
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let cfg = rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .expect("valid default TLS versions")
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(AcceptAnyCertVerifier))
+                .with_no_client_auth();
+            Arc::new(cfg)
+        })
+        .clone();
+    Connector::Rustls(cfg)
+}
+
+pub struct WsForwardHeaders {
+    pub cookie: Option<String>,
+    pub authorization: Option<String>,
+    pub origin: Option<String>,
+    pub user_agent: Option<String>,
+    pub protocol: Option<String>,
 }
 
 pub async fn bridge_websocket(
     client_ws: WebSocket,
     upstream_http_url: &str,
-    cookie_header: Option<String>,
-    basic_auth_header: Option<String>,
+    headers: WsForwardHeaders,
     proxy: Option<ProxyInfo>,
 ) {
-    if let Err(err) = bridge_websocket_inner(
-        client_ws,
-        upstream_http_url,
-        cookie_header,
-        basic_auth_header,
-        proxy,
-    )
-    .await
-    {
+    if let Err(err) = bridge_websocket_inner(client_ws, upstream_http_url, headers, proxy).await {
         tracing::debug!("panel websocket proxy closed: {err}");
     }
 }
@@ -100,8 +107,7 @@ pub async fn bridge_websocket(
 async fn bridge_websocket_inner(
     client_ws: WebSocket,
     upstream_http_url: &str,
-    cookie_header: Option<String>,
-    basic_auth_header: Option<String>,
+    headers: WsForwardHeaders,
     proxy: Option<ProxyInfo>,
 ) -> anyhow::Result<()> {
     let mut url = Url::parse(upstream_http_url)?;
@@ -119,18 +125,40 @@ async fn bridge_websocket_inner(
 
     let tcp = match proxy {
         Some(ref p) => connect_via_proxy(&host, port, p).await?,
-        None => TcpStream::connect((host.as_str(), port)).await?,
+        None => tokio::time::timeout(
+            Duration::from_secs(10),
+            TcpStream::connect((host.as_str(), port)),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("websocket upstream connect timed out"))??,
     };
+    let _ = tcp.set_nodelay(true);
 
     let mut req = url.as_str().into_client_request()?;
-    if let Some(cookie) = cookie_header {
+    if let Some(cookie) = headers.cookie {
         if let Ok(hv) = cookie.parse() {
             req.headers_mut().insert(http::header::COOKIE, hv);
         }
     }
-    if let Some(auth) = basic_auth_header {
+    if let Some(auth) = headers.authorization {
         if let Ok(hv) = auth.parse() {
             req.headers_mut().insert(http::header::AUTHORIZATION, hv);
+        }
+    }
+    if let Some(origin) = headers.origin {
+        if let Ok(hv) = origin.parse() {
+            req.headers_mut().insert(http::header::ORIGIN, hv);
+        }
+    }
+    if let Some(ua) = headers.user_agent {
+        if let Ok(hv) = ua.parse() {
+            req.headers_mut().insert(http::header::USER_AGENT, hv);
+        }
+    }
+    if let Some(proto) = headers.protocol {
+        if let Ok(hv) = proto.parse() {
+            req.headers_mut()
+                .insert(http::header::SEC_WEBSOCKET_PROTOCOL, hv);
         }
     }
 
@@ -140,7 +168,12 @@ async fn bridge_websocket_inner(
         None
     };
 
-    let (upstream_ws, _) = client_async_tls_with_config(req, tcp, None, connector).await?;
+    let (upstream_ws, _) = tokio::time::timeout(
+        Duration::from_secs(15),
+        client_async_tls_with_config(req, tcp, None, connector),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("websocket upstream handshake timed out"))??;
 
     let (mut client_tx, mut client_rx) = client_ws.split();
     let (mut up_tx, mut up_rx) = upstream_ws.split();

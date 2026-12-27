@@ -52,7 +52,9 @@ impl MainWorkspace {
                             .text_color(theme.foreground)
                             .child(match active_tool {
                                 RightToolSection::Sftp => "SFTP 文件管理器",
-                                RightToolSection::Monitor => "主机实时监控 (/proc)",
+                                RightToolSection::Transfers => "SFTP 传输队列 & 自动回传",
+                                RightToolSection::Monitor => "远程主机运维 (监控/进程/端口/服务/Docker)",
+                                RightToolSection::Ai => "AI 终端运维助手",
                                 RightToolSection::Snippets => "快捷命令 & 广播发送",
                                 RightToolSection::Recording => "会话录像审计",
                                 RightToolSection::Downloads => "面板下载管理器",
@@ -71,7 +73,9 @@ impl MainWorkspace {
             )
             .child(match active_tool {
                 RightToolSection::Sftp => self.render_sftp_tool(cx).into_any_element(),
-                RightToolSection::Monitor => self.render_monitor_tool(cx).into_any_element(),
+                RightToolSection::Transfers => self.render_transfers_drawer(cx),
+                RightToolSection::Monitor => self.render_remote_ops_tool(cx),
+                RightToolSection::Ai => self.render_ai_assistant_drawer(cx),
                 RightToolSection::Snippets => self.render_snippets_tool(cx).into_any_element(),
                 RightToolSection::Recording => self.render_recording_tool(cx).into_any_element(),
                 RightToolSection::Downloads => self.render_downloads_tool(cx).into_any_element(),
@@ -169,6 +173,34 @@ impl MainWorkspace {
                                 this.sftp_upload_with_dialog(tab_id, cx);
                             })),
                     )
+                    .child(
+                        Button::new("sftp-upload-dir")
+                            .outline()
+                            .xsmall()
+                            .icon(IconName::FolderPlus)
+                            .tooltip("递归上传整个本地文件夹（进入传输队列）")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.sftp_enqueue_folder_upload(tab_id, cx);
+                            })),
+                    )
+                    .child({
+                        let follow = self.settings.sftp_follow_cwd;
+                        Button::new("sftp-follow-cwd")
+                            .xsmall()
+                            .when(follow, |b| b.primary())
+                            .when(!follow, |b| b.ghost())
+                            .icon(IconName::Link)
+                            .tooltip(if follow {
+                                "已开启跟随终端工作目录 (OSC 7)"
+                            } else {
+                                "开启后自动跟随终端 cd 切换目录"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.sftp_follow_cwd = !this.settings.sftp_follow_cwd;
+                                let _ = this.services.db.save_settings(&this.settings);
+                                cx.notify();
+                            }))
+                    })
                     .child(
                         Button::new("sftp-ops-toggle")
                             .ghost()
@@ -366,7 +398,11 @@ impl MainWorkspace {
                                 let full_path = e.full_path.clone();
                                 let full_path_sel = e.full_path.clone();
                                 let full_path_dl = e.full_path.clone();
+                                let full_path_dldir = e.full_path.clone();
                                 let full_path_del = e.full_path.clone();
+                                let full_path_ext = e.full_path.clone();
+                                let full_path_prev = e.full_path.clone();
+                                let full_path_mid = e.full_path.clone();
                                 let is_dir = e.is_dir;
                                 let mode_oct = format!("{:03o}", e.permissions & 0o777);
                                 let meta_str = if is_dir {
@@ -383,6 +419,20 @@ impl MainWorkspace {
                                     .items_center()
                                     .justify_between()
                                     .hover(|s| s.bg(theme.list_hover))
+                                    .on_mouse_down(
+                                        gpui_kit::MouseButton::Middle,
+                                        cx.listener(move |this, _, _, cx| {
+                                            if let Some(WorkspaceTab::Terminal(tt)) =
+                                                this.tabs.iter().find(|t| t.id() == tab_id)
+                                            {
+                                                if let Some(p) = tt.active_pane() {
+                                                    let quoted = bt_core::shell_quote_posix(&full_path_mid);
+                                                    p.view.read(cx).send_bytes(format!("{quoted} ").into_bytes());
+                                                    this.set_status(format!("已发送路径到终端: {full_path_mid}"), cx);
+                                                }
+                                            }
+                                        }),
+                                    )
                                     .child(
                                         h_flex()
                                             .flex_1()
@@ -466,6 +516,34 @@ impl MainWorkspace {
                                             )
                                             .when(!is_dir, |row| {
                                                 row.child(
+                                                    Button::new(format!("sftp-prev-{i}"))
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .icon(IconName::Eye)
+                                                        .tooltip("只读快速预览 (文本/JSON/CSV/Markdown/图片)")
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            this.sftp_open_preview(
+                                                                tab_id,
+                                                                full_path_prev.clone(),
+                                                                cx,
+                                                            );
+                                                        })),
+                                                )
+                                                .child(
+                                                    Button::new(format!("sftp-exted-{i}"))
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .icon(IconName::ExternalLink)
+                                                        .tooltip("用本机编辑器打开（保存自动 SFTP 回传）")
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            this.sftp_open_external_editor(
+                                                                tab_id,
+                                                                full_path_ext.clone(),
+                                                                cx,
+                                                            );
+                                                        })),
+                                                )
+                                                .child(
                                                     Button::new(format!("sftp-dl-{i}"))
                                                         .ghost()
                                                         .xsmall()
@@ -475,6 +553,23 @@ impl MainWorkspace {
                                                             this.sftp_download_with_dialog(
                                                                 tab_id,
                                                                 full_path_dl.clone(),
+                                                                cx,
+                                                            );
+                                                        })),
+                                                )
+                                            })
+                                            .when(is_dir, |row| {
+                                                let dir_dl = full_path_dldir.clone();
+                                                row.child(
+                                                    Button::new(format!("sftp-dldir-{i}"))
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .icon(IconName::Download)
+                                                        .tooltip("递归下载此目录（进入传输队列）")
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            this.sftp_enqueue_folder_download(
+                                                                tab_id,
+                                                                dir_dl.clone(),
                                                                 cx,
                                                             );
                                                         })),
@@ -503,123 +598,7 @@ impl MainWorkspace {
             .into_any_element()
     }
 
-    fn render_monitor_tool(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme().clone();
-        let Some(tab_idx) = self.active_terminal_tab_index() else {
-            return div()
-                .p_4()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child("请先打开并选中一个 SSH 终端标签页")
-                .into_any_element();
-        };
-
-        let (tab_id, telemetry) = match &self.tabs[tab_idx] {
-            WorkspaceTab::Terminal(t) => (t.id, t.active_pane().and_then(|p| p.telemetry.clone())),
-            _ => return div().into_any_element(),
-        };
-
-        v_flex()
-            .id("monitor-scroll")
-            .flex_1()
-            .p_3()
-            .gap_2p5()
-            .overflow_y_scroll()
-            .child(
-                h_flex()
-                    .justify_between()
-                    .items_center()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child("通过 SFTP 直读远程 /proc"),
-                    )
-                    .child(
-                        Button::new("btn-sample-telemetry")
-                            .outline()
-                            .xsmall()
-                            .icon(IconName::RefreshCw)
-                            .label("立即采样")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.sample_terminal_telemetry(tab_id, cx);
-                            })),
-                    ),
-            )
-            .child(match telemetry {
-                None => div()
-                    .p_3()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child("尚未采集数据，点击「立即采样」刷新指标。")
-                    .into_any_element(),
-                Some(t) => v_flex()
-                    .gap_2()
-                    .child(self.metric_block(
-                        "系统概览",
-                        &format!("{} · 运行 {} 天", t.os_release, t.uptime_days),
-                        &format!(
-                            "Load: {:.2} / {:.2} / {:.2} · 进程: {}/{}",
-                            t.load_one, t.load_five, t.load_fifteen, t.process_running, t.process_total
-                        ),
-                        None,
-                        cx,
-                    ))
-                    .child(self.metric_block(
-                        &format!("CPU ({} 核)", t.cpu_cores),
-                        &format!("{:.1}%", t.cpu_percent),
-                        &t.cpu_model,
-                        Some(t.cpu_percent),
-                        cx,
-                    ))
-                    .child(self.metric_block(
-                        "内存",
-                        &format!(
-                            "{} / {} ({:.1}%)",
-                            format_human_bytes(t.mem_used_bytes),
-                            format_human_bytes(t.mem_total_bytes),
-                            t.mem_percent
-                        ),
-                        &format!(
-                            "Swap: {} / {}",
-                            format_human_bytes(t.swap_used_bytes),
-                            format_human_bytes(t.swap_total_bytes)
-                        ),
-                        Some(t.mem_percent),
-                        cx,
-                    ))
-                    .child(self.metric_block(
-                        "网络 IO",
-                        &format!(
-                            "↓ {}/s · ↑ {}/s",
-                            format_human_bytes(t.net_rx_per_sec),
-                            format_human_bytes(t.net_tx_per_sec)
-                        ),
-                        &format!(
-                            "累计 ↓ {} · ↑ {}",
-                            format_human_bytes(t.net_rx_bytes),
-                            format_human_bytes(t.net_tx_bytes)
-                        ),
-                        None,
-                        cx,
-                    ))
-                    .child(self.metric_block(
-                        "磁盘 IO",
-                        &format!(
-                            "读 {}/s · 写 {}/s",
-                            format_human_bytes(t.disk_read_per_sec),
-                            format_human_bytes(t.disk_write_per_sec)
-                        ),
-                        &format!("IOPS: {}", t.disk_iops),
-                        None,
-                        cx,
-                    ))
-                    .into_any_element(),
-            })
-            .into_any_element()
-    }
-
-    fn metric_block(
+    pub(crate) fn metric_block(
         &self,
         title: &str,
         primary: &str,

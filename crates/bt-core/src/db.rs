@@ -1488,6 +1488,37 @@ impl BtDatabase {
         self.set_setting_str("cloud_sync_config", &serde_json::to_string(cfg)?)
     }
 
+    /// Loads any JSON-serialized feature catalog (tunnels, jump map, known hosts, OTP, AI config, notes, generic sync).
+    pub fn load_json_meta<T: serde::de::DeserializeOwned + Default>(&self, key: &str) -> T {
+        let aes = self.current_key();
+        self.get_setting_str(key)
+            .ok()
+            .flatten()
+            .and_then(|raw| {
+                let plain = decrypt_db_field(&raw, aes.as_deref());
+                serde_json::from_str(&plain).ok()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Saves a JSON-serialized feature catalog; when `encrypt` is true and a master lock
+    /// password is active, encrypts the payload using `BTx:` AES-128-ECB at rest.
+    pub fn save_json_meta<T: serde::Serialize>(
+        &self,
+        key: &str,
+        value: &T,
+        encrypt: bool,
+    ) -> Result<()> {
+        let json = serde_json::to_string(value)?;
+        let stored = if encrypt {
+            let aes = self.current_key();
+            encrypt_db_field(&json, aes.as_deref())
+        } else {
+            json
+        };
+        self.set_setting_str(key, &stored)
+    }
+
     // -------------------------------------------------------------------------
     // Batch Scripts & Execution Audit Records
     // -------------------------------------------------------------------------

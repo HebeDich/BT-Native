@@ -34,6 +34,8 @@ use crate::split_tree::SplitNode;
 pub enum ActivitySection {
     Panels,
     Terminals,
+    Tunnels,
+    Notes,
     Batch,
     Proxies,
     Recordings,
@@ -49,6 +51,7 @@ pub enum SettingsSubTab {
     Terminal,
     HighlightTriggers,
     MiniIde,
+    VaultAi,
     SecuritySync,
     General,
 }
@@ -104,6 +107,7 @@ pub enum ConfirmAction {
     DeleteSshGroup { id: i64, name: String },
     DeleteRecording { id: i64, label: String },
     ClearLockPassword,
+    CloseAllTabs { count: usize },
 }
 
 /// Sub-sections inside the multi-host Batch Operations center.
@@ -118,7 +122,9 @@ pub enum BatchSubTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RightToolSection {
     Sftp,
+    Transfers,
     Monitor,
+    Ai,
     Snippets,
     Recording,
     Downloads,
@@ -545,6 +551,8 @@ pub struct AppServices {
     pub recordings_dir: PathBuf,
     pub logs_dir: PathBuf,
     pub downloads_dir: PathBuf,
+    #[cfg_attr(not(feature = "webview"), allow(dead_code))]
+    pub webview_data_dir: PathBuf,
 }
 
 impl AppServices {
@@ -560,9 +568,11 @@ impl AppServices {
         let recordings_dir = data_dir.join("recordings");
         let logs_dir = data_dir.join("logs").join("terminal");
         let downloads_dir = data_dir.join("downloads");
+        let webview_data_dir = data_dir.join("webview2");
         std::fs::create_dir_all(&recordings_dir)?;
         std::fs::create_dir_all(&logs_dir)?;
         std::fs::create_dir_all(&downloads_dir)?;
+        std::fs::create_dir_all(&webview_data_dir)?;
 
         let db = BtDatabase::open(data_dir.join("data.db"))?;
         db.seed_defaults_if_empty()?;
@@ -599,6 +609,7 @@ impl AppServices {
             recordings_dir,
             logs_dir,
             downloads_dir,
+            webview_data_dir,
         })
     }
 }

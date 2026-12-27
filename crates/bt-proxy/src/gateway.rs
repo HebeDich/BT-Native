@@ -9,14 +9,15 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{FromRequestParts, Request, State, WebSocketUpgrade};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
+use axum::serve::ListenerExt as _;
 use bt_core::{
     BtDatabase, EventBus, PanelDownload, PanelInfo, ProxyInfo, WorkspaceEvent,
 };
@@ -27,7 +28,7 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use url::Url;
 
-use crate::ws::bridge_websocket;
+use crate::ws::{WsForwardHeaders, bridge_websocket};
 
 #[derive(Clone)]
 struct PanelRouteState {
@@ -42,10 +43,18 @@ struct PanelRouteState {
     downloads_dir: PathBuf,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GatewayConfigKey {
+    upstream_origin: String,
+    proxy_url: Option<String>,
+    basic_auth_header: Option<String>,
+}
+
 pub struct ActivePanelGateway {
     pub panel_id: i64,
     pub local_addr: SocketAddr,
     pub upstream_origin: String,
+    config_key: GatewayConfigKey,
     shutdown_tx: Option<oneshot::Sender<()>>,
 }
 
@@ -57,22 +66,28 @@ impl ActivePanelGateway {
     /// Maps a remote full URL (e.g. `https://host:8888/login?tmp_token=xxx`)
     /// onto this panel's local loopback origin (`http://127.0.0.1:<port>/login?tmp_token=xxx`).
     pub fn map_url(&self, remote_url: &str) -> String {
-        if let Ok(parsed) = Url::parse(remote_url) {
-            let mut path_and_q = parsed.path().to_string();
-            if let Some(q) = parsed.query() {
-                path_and_q.push('?');
-                path_and_q.push_str(q);
-            }
-            format!("{}{}", self.local_origin(), path_and_q)
-        } else {
-            format!("{}/", self.local_origin())
-        }
+        map_remote_url_to_local(self.local_addr, remote_url)
     }
 
     pub fn shutdown(&mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
+    }
+}
+
+/// Maps a remote panel URL onto a local loopback gateway address while preserving path & query.
+pub fn map_remote_url_to_local(local_addr: SocketAddr, remote_url: &str) -> String {
+    let origin = format!("http://127.0.0.1:{}", local_addr.port());
+    if let Ok(parsed) = Url::parse(remote_url) {
+        let mut path_and_q = parsed.path().to_string();
+        if let Some(q) = parsed.query() {
+            path_and_q.push('?');
+            path_and_q.push_str(q);
+        }
+        format!("{origin}{path_and_q}")
+    } else {
+        format!("{origin}/")
     }
 }
 
@@ -102,17 +117,15 @@ impl PanelGatewayManager {
     }
 
     /// Ensures a dedicated loopback proxy exists for `panel` and returns its local origin + mapped entry URL.
+    ///
+    /// If the panel's URL, upstream proxy, or Basic Auth credentials changed since the gateway was
+    /// started, the stale gateway is recycled automatically so new settings take effect immediately.
     pub async fn ensure_panel(
         &self,
         panel: &PanelInfo,
         proxy: Option<ProxyInfo>,
         entry_remote_url: &str,
     ) -> anyhow::Result<(SocketAddr, String)> {
-        if let Some(existing) = self.gateways.get(&panel.panel_id) {
-            let gw = existing.lock().await;
-            return Ok((gw.local_addr, gw.map_url(entry_remote_url)));
-        }
-
         let parsed = Url::parse(panel.url.trim())
             .or_else(|_| Url::parse(entry_remote_url.trim()))?;
         let upstream_origin = format!(
@@ -121,17 +134,6 @@ impl PanelGatewayManager {
             parsed.host_str().unwrap_or("127.0.0.1"),
             parsed.port().map(|p| format!(":{p}")).unwrap_or_default()
         );
-
-        let mut client_builder = reqwest::Client::builder()
-            .danger_accept_invalid_certs(true)
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(12))
-            .pool_max_idle_per_host(16);
-
-        if let Some(ref p) = proxy {
-            client_builder = client_builder.proxy(reqwest::Proxy::all(p.to_url_string())?);
-        }
-        let client = client_builder.build()?;
 
         let basic_auth_header = if !panel.username.is_empty() && !panel.password.is_empty() {
             use base64::Engine as _;
@@ -142,9 +144,57 @@ impl PanelGatewayManager {
             None
         };
 
+        let proxy_url = proxy.as_ref().map(ProxyInfo::to_url_string);
+        let desired_key = GatewayConfigKey {
+            upstream_origin: upstream_origin.clone(),
+            proxy_url: proxy_url.clone(),
+            basic_auth_header: basic_auth_header.clone(),
+        };
+
+        if let Some(existing) = self.gateways.get(&panel.panel_id) {
+            let gw = existing.lock().await;
+            if gw.config_key == desired_key {
+                return Ok((gw.local_addr, gw.map_url(entry_remote_url)));
+            }
+            drop(gw);
+            drop(existing);
+            self.close_panel(panel.panel_id).await;
+        }
+
+        let mut client_builder = reqwest::Client::builder()
+            .danger_accept_invalid_certs(true)
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(60))
+            .pool_max_idle_per_host(32)
+            .pool_idle_timeout(Duration::from_secs(90))
+            .tcp_nodelay(true)
+            .tcp_keepalive(Duration::from_secs(30));
+
+        if let Some(ref url_str) = proxy_url {
+            client_builder = client_builder.proxy(reqwest::Proxy::all(url_str)?);
+        } else {
+            // Direct panels must never silently inherit system/environment HTTP_PROXY settings.
+            client_builder = client_builder.no_proxy();
+        }
+        let client = client_builder.build()?;
+
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let local_addr = listener.local_addr()?;
         let local_origin = format!("http://127.0.0.1:{}", local_addr.port());
+
+        // Pre-warm a single upstream TCP+TLS(+proxy) connection in the background so the
+        // first WebView navigation hits an already-pooled connection instead of waiting on
+        // cold proxy + TLS handshakes.
+        let warm_client = client.clone();
+        let warm_url = format!("{upstream_origin}/");
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(4),
+                warm_client.head(&warm_url).send(),
+            )
+            .await;
+        });
 
         let route_state = PanelRouteState {
             panel_id: panel.panel_id,
@@ -164,6 +214,9 @@ impl PanelGatewayManager {
             .with_state(route_state);
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let listener = listener.tap_io(|tcp_stream| {
+            let _ = tcp_stream.set_nodelay(true);
+        });
         tokio::spawn(async move {
             let server = axum::serve(listener, app).with_graceful_shutdown(async move {
                 let _ = shutdown_rx.await;
@@ -177,6 +230,7 @@ impl PanelGatewayManager {
             panel_id: panel.panel_id,
             local_addr,
             upstream_origin,
+            config_key: desired_key,
             shutdown_tx: Some(shutdown_tx),
         };
         let mapped_url = gw.map_url(entry_remote_url);
@@ -191,12 +245,32 @@ impl PanelGatewayManager {
         }
     }
 
+    pub async fn close_all(&self) {
+        let ids: Vec<i64> = self.gateways.iter().map(|e| *e.key()).collect();
+        for id in ids {
+            self.close_panel(id).await;
+        }
+    }
+
     pub fn active_count(&self) -> usize {
         self.gateways.len()
     }
 }
 
+fn is_hop_by_hop_header(name: &header::HeaderName) -> bool {
+    let s = name.as_str();
+    s.eq_ignore_ascii_case("connection")
+        || s.eq_ignore_ascii_case("keep-alive")
+        || s.eq_ignore_ascii_case("proxy-authenticate")
+        || s.eq_ignore_ascii_case("proxy-authorization")
+        || s.eq_ignore_ascii_case("te")
+        || s.eq_ignore_ascii_case("trailers")
+        || s.eq_ignore_ascii_case("transfer-encoding")
+        || s.eq_ignore_ascii_case("upgrade")
+}
+
 async fn handle_request(State(state): State<PanelRouteState>, req: Request) -> Response {
+    let started = Instant::now();
     let path_and_query = req
         .uri()
         .path_and_query()
@@ -214,20 +288,43 @@ async fn handle_request(State(state): State<PanelRouteState>, req: Request) -> R
     if is_ws {
         let (mut parts, _body) = req.into_parts();
         if let Ok(ws_upgrade) = WebSocketUpgrade::from_request_parts(&mut parts, &state).await {
-            let cookie_header = parts
+            let cookie = parts
                 .headers
                 .get(header::COOKIE)
                 .and_then(|v| v.to_str().ok())
                 .map(ToOwned::to_owned);
-            let auth_header = parts
+            let authorization = parts
                 .headers
                 .get(header::AUTHORIZATION)
                 .and_then(|v| v.to_str().ok())
                 .map(ToOwned::to_owned)
                 .or_else(|| state.basic_auth_header.clone());
+            let origin = parts
+                .headers
+                .get(header::ORIGIN)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.replace(&state.local_origin, &state.upstream_origin))
+                .or_else(|| Some(state.upstream_origin.clone()));
+            let user_agent = parts
+                .headers
+                .get(header::USER_AGENT)
+                .and_then(|v| v.to_str().ok())
+                .map(ToOwned::to_owned);
+            let protocol = parts
+                .headers
+                .get(header::SEC_WEBSOCKET_PROTOCOL)
+                .and_then(|v| v.to_str().ok())
+                .map(ToOwned::to_owned);
             let proxy = state.proxy.clone();
+            let ws_headers = WsForwardHeaders {
+                cookie,
+                authorization,
+                origin,
+                user_agent,
+                protocol,
+            };
             return ws_upgrade.on_upgrade(move |socket| async move {
-                bridge_websocket(socket, &upstream_url, cookie_header, auth_header, proxy).await;
+                bridge_websocket(socket, &upstream_url, ws_headers, proxy).await;
             });
         }
         return (StatusCode::BAD_REQUEST, "invalid websocket upgrade request").into_response();
@@ -235,14 +332,18 @@ async fn handle_request(State(state): State<PanelRouteState>, req: Request) -> R
 
     // 2. HTTP / HTTPS request forwarding
     let method = req.method().clone();
+    let has_content_length = req.headers().contains_key(header::CONTENT_LENGTH);
+    let has_transfer_encoding = req.headers().contains_key(header::TRANSFER_ENCODING);
+    let content_length_hint = req
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok());
+
     let mut fwd_headers = HeaderMap::new();
     let mut has_auth = false;
     for (name, val) in req.headers() {
-        if name == header::HOST
-            || name == header::CONNECTION
-            || name == header::TRANSFER_ENCODING
-            || name == header::CONTENT_LENGTH
-        {
+        if name == header::HOST || name == header::CONTENT_LENGTH || is_hop_by_hop_header(name) {
             continue;
         }
         if name == header::AUTHORIZATION {
@@ -269,22 +370,55 @@ async fn handle_request(State(state): State<PanelRouteState>, req: Request) -> R
         }
     }
 
-    let body_bytes = match axum::body::to_bytes(req.into_body(), 128 * 1024 * 1024).await {
-        Ok(b) => b,
-        Err(e) => return (StatusCode::BAD_REQUEST, format!("body read failed: {e}")).into_response(),
-    };
-
     let mut req_builder = state
         .client
-        .request(method, &upstream_url)
+        .request(method.clone(), &upstream_url)
         .headers(fwd_headers);
-    if !body_bytes.is_empty() {
-        req_builder = req_builder.body(body_bytes);
+
+    // Avoid buffering GET/HEAD/DELETE/OPTIONS or streaming large uploads through RAM.
+    // For small requests with a known Content-Length (<= 256 KB, e.g. login / AJAX form POSTs),
+    // buffer into reusable `Bytes` so reqwest sends exact `Content-Length` rather than
+    // `Transfer-Encoding: chunked` (some legacy Python/gevent/Flask BT-Panel endpoints reject
+    // or stall on chunked POST bodies). Larger bodies stream directly without full buffering.
+    const SMALL_BODY_INLINE_LIMIT: usize = 256 * 1024;
+    let may_have_body = !matches!(method, Method::GET | Method::HEAD | Method::OPTIONS)
+        && (has_transfer_encoding
+            || content_length_hint.unwrap_or(0) > 0
+            || (!has_content_length && matches!(method, Method::POST | Method::PUT | Method::PATCH)));
+    if may_have_body {
+        if !has_transfer_encoding
+            && content_length_hint.is_some_and(|len| len <= SMALL_BODY_INLINE_LIMIT as u64)
+        {
+            let body_bytes = match axum::body::to_bytes(req.into_body(), SMALL_BODY_INLINE_LIMIT).await
+            {
+                Ok(b) => b,
+                Err(e) => {
+                    return (StatusCode::BAD_REQUEST, format!("body read failed: {e}"))
+                        .into_response();
+                }
+            };
+            req_builder = req_builder.body(body_bytes);
+        } else {
+            if let Some(len) = content_length_hint {
+                if let Ok(hv) = HeaderValue::from_str(&len.to_string()) {
+                    req_builder = req_builder.header(header::CONTENT_LENGTH, hv);
+                }
+            }
+            let stream = req.into_body().into_data_stream();
+            req_builder = req_builder.body(reqwest::Body::wrap_stream(stream));
+        }
     }
 
     let upstream_resp = match req_builder.send().await {
         Ok(r) => r,
         Err(e) => {
+            tracing::warn!(
+                panel_id = state.panel_id,
+                method = %method,
+                path = %path_and_query,
+                elapsed_ms = started.elapsed().as_millis(),
+                "BT-Panel gateway upstream error: {e}"
+            );
             return (
                 StatusCode::BAD_GATEWAY,
                 format!("BT-Panel gateway error (panel {}): {e}", state.panel_id),
@@ -293,15 +427,28 @@ async fn handle_request(State(state): State<PanelRouteState>, req: Request) -> R
         }
     };
 
+    let elapsed_ms = started.elapsed().as_millis();
+    if elapsed_ms >= 2000 {
+        tracing::debug!(
+            panel_id = state.panel_id,
+            method = %method,
+            path = %path_and_query,
+            status = %upstream_resp.status(),
+            elapsed_ms,
+            "slow panel proxy response"
+        );
+    }
+
     let status = upstream_resp.status();
     let mut out_headers = HeaderMap::new();
     let mut attachment_filename: Option<String> = None;
     let content_length = upstream_resp.content_length().unwrap_or(0) as i64;
 
     for (name, val) in upstream_resp.headers() {
-        if name == header::TRANSFER_ENCODING
+        if is_hop_by_hop_header(name)
             || name == header::CONTENT_SECURITY_POLICY
             || name == header::STRICT_TRANSPORT_SECURITY
+            || name == header::ALT_SVC
         {
             continue;
         }
@@ -366,13 +513,17 @@ async fn handle_request(State(state): State<PanelRouteState>, req: Request) -> R
         let bus_clone = state.event_bus.clone();
         let mut upstream_stream = upstream_resp.bytes_stream();
 
-        let (tx, rx) = tokio::sync::mpsc::channel::<std::result::Result<bytes::Bytes, std::io::Error>>(16);
+        let (tx, rx) =
+            tokio::sync::mpsc::channel::<std::result::Result<bytes::Bytes, std::io::Error>>(32);
         tokio::spawn(async move {
-            let mut file = match tokio::fs::create_dir_all(save_path.parent().unwrap_or(&save_path)).await {
+            let mut file = match tokio::fs::create_dir_all(save_path.parent().unwrap_or(&save_path))
+                .await
+            {
                 Ok(_) => tokio::fs::File::create(&save_path).await.ok(),
                 Err(_) => None,
             };
             let mut received: i64 = 0;
+            let mut last_report = Instant::now();
             while let Some(chunk) = upstream_stream.next().await {
                 match chunk {
                     Ok(bytes) => {
@@ -380,19 +531,25 @@ async fn handle_request(State(state): State<PanelRouteState>, req: Request) -> R
                         if let Some(ref mut f) = file {
                             let _ = f.write_all(&bytes).await;
                         }
-                        let now = chrono::Utc::now().timestamp();
-                        let elapsed = (now - start_time).max(1);
-                        record.received_size = received;
-                        record.update_time = now;
-                        record.speed = format!("{}/s", format_bytes((received / elapsed) as u64));
-                        if record.file_size > 0 {
-                            record.progress =
-                                ((received as f64 / record.file_size as f64) * 100.0).clamp(0.0, 100.0) as i32;
+                        if last_report.elapsed() >= Duration::from_millis(250) {
+                            last_report = Instant::now();
+                            let now = chrono::Utc::now().timestamp();
+                            let elapsed = (now - start_time).max(1);
+                            record.received_size = received;
+                            record.update_time = now;
+                            record.speed =
+                                format!("{}/s", format_bytes((received / elapsed) as u64));
+                            if record.file_size > 0 {
+                                record.progress = ((received as f64 / record.file_size as f64)
+                                    * 100.0)
+                                    .clamp(0.0, 100.0)
+                                    as i32;
+                            }
+                            if let Some(ref db) = db_clone {
+                                let _ = db.update_panel_download(&record);
+                            }
+                            bus_clone.publish(WorkspaceEvent::PanelDownloadUpdated(record.clone()));
                         }
-                        if let Some(ref db) = db_clone {
-                            let _ = db.update_panel_download(&record);
-                        }
-                        bus_clone.publish(WorkspaceEvent::PanelDownloadUpdated(record.clone()));
                         if tx.send(Ok(bytes)).await.is_err() {
                             break;
                         }
@@ -410,9 +567,13 @@ async fn handle_request(State(state): State<PanelRouteState>, req: Request) -> R
                 }
             }
             let end = chrono::Utc::now().timestamp();
+            let elapsed = (end - start_time).max(1);
+            record.received_size = received;
+            record.speed = format!("{}/s", format_bytes((received / elapsed) as u64));
             record.status = 2;
             record.progress = 100;
             record.end_time = end;
+            record.update_time = end;
             record.time_consuming = end - start_time;
             if let Some(ref db) = db_clone {
                 let _ = db.update_panel_download(&record);
@@ -489,7 +650,7 @@ fn format_bytes(bytes: u64) -> String {
 mod tests {
     use super::*;
     use axum::extract::ws::Message;
-    use axum::routing::get;
+    use axum::routing::{get, post};
     use futures_util::SinkExt;
 
     #[test]
@@ -530,6 +691,10 @@ mod tests {
                 }),
             )
             .route(
+                "/echo",
+                post(|body: String| async move { body }),
+            )
+            .route(
                 "/ws",
                 get(|ws: WebSocketUpgrade| async move {
                     ws.on_upgrade(|mut sock| async move {
@@ -565,7 +730,14 @@ mod tests {
             .await
             .unwrap();
 
-        let resp = reqwest::get(&mapped).await.unwrap();
+        let resp = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(&mapped)
+            .send()
+            .await
+            .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         let set_cookie = resp
             .headers()
@@ -578,6 +750,19 @@ mod tests {
         let text = resp.text().await.unwrap();
         assert!(text.starts_with("auth=Basic "));
 
+        // Verify POST body streaming works through the gateway
+        let echo_resp = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .post(format!("http://127.0.0.1:{}/echo", gw_addr.port()))
+            .body("hello-stream-body")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(echo_resp.status(), StatusCode::OK);
+        assert_eq!(echo_resp.text().await.unwrap(), "hello-stream-body");
+
         // Verify WebSocket proxy through the gateway
         let ws_url = format!("ws://127.0.0.1:{}/ws", gw_addr.port());
         let (mut ws_stream, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
@@ -587,6 +772,19 @@ mod tests {
             .unwrap();
         let reply = ws_stream.next().await.unwrap().unwrap();
         assert_eq!(reply.into_text().unwrap(), "echo:bt-panel-ws");
+
+        // Verify config change automatically recycles the gateway onto a fresh listener
+        let mut updated_panel = panel.clone();
+        updated_panel.password = "new-secret".into();
+        let (new_addr, _) = mgr
+            .ensure_panel(
+                &updated_panel,
+                None,
+                &format!("http://127.0.0.1:{}/hello", mock_addr.port()),
+            )
+            .await
+            .unwrap();
+        assert_ne!(new_addr, gw_addr);
 
         mgr.close_panel(42).await;
         assert_eq!(mgr.active_count(), 0);

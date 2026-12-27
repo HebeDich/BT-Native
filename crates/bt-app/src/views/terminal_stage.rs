@@ -302,6 +302,110 @@ impl MainWorkspace {
                         }
                     }
                 }
+
+                // Follow terminal OSC 7 CWD in SFTP panel automatically
+                if self.settings.sftp_follow_cwd {
+                    let sync_cwd = self.tabs.iter().find_map(|t| match t {
+                        WorkspaceTab::Terminal(tab) if tab.id == tab_id => {
+                            let p = tab.pane(pane_id)?;
+                            if p.sftp.is_none() {
+                                return None;
+                            }
+                            let cwd = p.view.read(cx).emulator().last_cwd();
+                            if cwd.starts_with('/') && cwd != p.sftp_path {
+                                Some(cwd)
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    });
+                    if let Some(cwd) = sync_cwd {
+                        self.sftp_navigate(tab_id, cwd, cx);
+                    }
+                }
+
+                // Credential regex auto-fill rules (with 4s per-rule cooldown)
+                if self.vault.autofill_rules.iter().any(|r| r.enabled) {
+                    let pane_view = self.tabs.iter().find_map(|t| match t {
+                        WorkspaceTab::Terminal(tab) if tab.id == tab_id => {
+                            tab.pane(pane_id).map(|p| p.view.clone())
+                        }
+                        _ => None,
+                    });
+                    if let Some(view) = pane_view {
+                        let tail = view.read(cx).recent_output_text(3);
+                        let last_line = tail
+                            .lines()
+                            .rev()
+                            .find(|l| !l.trim().is_empty())
+                            .unwrap_or("");
+                        if !last_line.is_empty() {
+                            let now = std::time::Instant::now();
+                            let rules = self.vault.autofill_rules.clone();
+                            for rule in rules {
+                                if !rule.enabled || rule.secret_value.is_empty() {
+                                    continue;
+                                }
+                                let key = (pane_id, rule.id.clone());
+                                if let Some(prev) = self.vault.autofill_cooldowns.get(&key) {
+                                    if prev.elapsed() < Duration::from_secs(4) {
+                                        continue;
+                                    }
+                                }
+                                if let Ok(re) = regex::Regex::new(&rule.prompt_regex) {
+                                    if re.is_match(last_line) {
+                                        let mut bytes = rule.secret_value.into_bytes();
+                                        if rule.append_enter {
+                                            bytes.push(b'\r');
+                                        }
+                                        view.read(cx).send_bytes(bytes);
+                                        self.vault.autofill_cooldowns.insert(key, now);
+                                        self.set_status(
+                                            format!("凭据自动填充规则「{}」已响应", rule.name),
+                                            cx,
+                                        );
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            TerminalActionEvent::ActionLinkClicked { kind, value } => {
+                match kind {
+                    bt_terminal::LinkKind::Url => {
+                        let _ = open::that(&value);
+                        self.set_status(format!("已打开链接: {value}"), cx);
+                    }
+                    bt_terminal::LinkKind::Ipv4 | bt_terminal::LinkKind::HostPort => {
+                        cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
+                        self.set_status(format!("已复制地址到剪贴板: {value}"), cx);
+                    }
+                    bt_terminal::LinkKind::ArchiveFile => {
+                        let lower = value.to_ascii_lowercase();
+                        let cmd = if lower.ends_with(".zip") {
+                            format!("unzip {}", bt_core::shell_quote_posix(&value))
+                        } else if lower.ends_with(".gz") && !lower.ends_with(".tar.gz") {
+                            format!("gunzip {}", bt_core::shell_quote_posix(&value))
+                        } else {
+                            format!("tar -xf {}", bt_core::shell_quote_posix(&value))
+                        };
+                        if let Some(WorkspaceTab::Terminal(tab)) =
+                            self.tabs.iter_mut().find(|t| t.id() == tab_id)
+                        {
+                            tab.cmd_bar_open = true;
+                            tab.cmd_multiline_open = false;
+                        }
+                        self.term_cmd_input
+                            .update(cx, |s, cx| s.set_value(cmd, window, cx));
+                        self.set_status(
+                            format!("已为归档文件 {value} 填充解压命令，回车即可执行"),
+                            cx,
+                        );
+                    }
+                }
             }
             TerminalActionEvent::BellRang => {
                 let is_active = self.active_tab_id == Some(tab_id);
@@ -816,13 +920,53 @@ impl MainWorkspace {
             return;
         }
         if broadcast {
-            self.broadcast_snippet_to_all_terminals(shell.shell_id, &shell.content, cx);
+            self.dispatch_command_with_risk_guard(
+                shell.content.clone(),
+                crate::features::DangerDispatchTarget::TerminalBroadcastAll,
+                format!("快捷命令广播「{}」", shell.title),
+                window,
+                cx,
+            );
         } else {
-            self.send_snippet_to_active_terminal(shell.shell_id, &shell.content, cx);
+            self.dispatch_command_with_risk_guard(
+                shell.content.clone(),
+                crate::features::DangerDispatchTarget::TerminalSingle { tab_id },
+                format!("快捷命令「{}」", shell.title),
+                window,
+                cx,
+            );
         }
     }
 
     pub fn dispatch_multiline_cmd(
+        &mut self,
+        tab_id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let multiline_open = match self.tabs.iter().find(|t| t.id() == tab_id) {
+            Some(WorkspaceTab::Terminal(t)) => t.cmd_multiline_open,
+            _ => return,
+        };
+        let raw = if multiline_open {
+            self.term_cmd_multiline.read(cx).value().to_string()
+        } else {
+            self.term_cmd_input.read(cx).value().to_string()
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.dispatch_command_with_risk_guard(
+            trimmed.to_string(),
+            crate::features::DangerDispatchTarget::TerminalTabMultiline { tab_id },
+            "终端命令发送栏",
+            window,
+            cx,
+        );
+    }
+
+    pub fn dispatch_multiline_cmd_unchecked(
         &mut self,
         tab_id: Uuid,
         window: &mut Window,
@@ -2172,65 +2316,119 @@ impl MainWorkspace {
         let theme = cx.theme().clone();
 
         if !multiline_open {
-            return h_flex()
+            let cur_text = self.term_cmd_input.read(cx).value().trim().to_string();
+            let in_alt = self
+                .tabs
+                .iter()
+                .find_map(|t| match t {
+                    WorkspaceTab::Terminal(tt) if tt.id == tab_id => {
+                        tt.active_pane().map(|p| p.view.read(cx).is_alt_screen())
+                    }
+                    _ => None,
+                })
+                .unwrap_or(false);
+            let suggestions = if self.settings.terminal_autocomplete && !in_alt && !cur_text.is_empty() {
+                self.ai_notes.cmd_history.suggest(&cur_text, 5)
+            } else {
+                Vec::new()
+            };
+
+            return v_flex()
                 .w_full()
-                .h(px(34.0))
-                .px_2p5()
-                .gap_1p5()
-                .bg(theme.background)
-                .border_t_1()
-                .border_color(theme.border)
-                .items_center()
+                .when(!suggestions.is_empty(), |box_el| {
+                    box_el.child(
+                        h_flex()
+                            .w_full()
+                            .px_2p5()
+                            .py_1()
+                            .gap_1()
+                            .bg(theme.sidebar)
+                            .border_t_1()
+                            .border_color(theme.border)
+                            .items_center()
+                            .flex_wrap()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("历史补全:"),
+                            )
+                            .children(suggestions.into_iter().enumerate().map(|(idx, sug)| {
+                                let s_fill = sug.clone();
+                                Button::new(format!("cmd-ac-{tab_id}-{idx}"))
+                                    .outline()
+                                    .xsmall()
+                                    .label(sug)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.term_cmd_input.update(cx, |st, cx| {
+                                            st.set_value(s_fill.clone(), window, cx);
+                                        });
+                                        cx.notify();
+                                    }))
+                            })),
+                    )
+                })
                 .child(
-                    div()
-                        .font_family(theme.mono_font_family.clone())
-                        .text_xs()
-                        .font_semibold()
-                        .text_color(theme.primary)
-                        .child("❯"),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(120.0))
-                        .child(Input::new(&self.term_cmd_input).cleanable(true)),
-                )
-                .child(
-                    Button::new(format!("cmd-expand-{tab_id}"))
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::Maximize2)
-                        .tooltip("展开多行命令发送器 (支持逐行定时发送与目标选择)")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(WorkspaceTab::Terminal(tt)) =
-                                this.tabs.iter_mut().find(|t| t.id() == tab_id)
-                            {
-                                tt.cmd_multiline_open = true;
-                            }
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    Button::new(format!("cmd-send-1-{tab_id}"))
-                        .primary()
-                        .xsmall()
-                        .icon(IconName::Play)
-                        .label("发送")
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.dispatch_multiline_cmd(tab_id, window, cx);
-                        })),
-                )
-                .child(
-                    Button::new(format!("cmd-qopen-{tab_id}"))
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::Zap)
-                        .tooltip("打开快捷命令库")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.right_tool = RightToolSection::Snippets;
-                            this.right_drawer_open = true;
-                            cx.notify();
-                        })),
+                    h_flex()
+                        .w_full()
+                        .h(px(34.0))
+                        .px_2p5()
+                        .gap_1p5()
+                        .bg(theme.background)
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .items_center()
+                        .child(
+                            div()
+                                .font_family(theme.mono_font_family.clone())
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(theme.primary)
+                                .child("❯"),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(120.0))
+                                .child(Input::new(&self.term_cmd_input).cleanable(true)),
+                        )
+                        .child(
+                            Button::new(format!("cmd-expand-{tab_id}"))
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Maximize2)
+                                .tooltip("展开多行命令发送器 (支持逐行定时发送与目标选择)")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(WorkspaceTab::Terminal(tt)) =
+                                        this.tabs.iter_mut().find(|t| t.id() == tab_id)
+                                    {
+                                        tt.cmd_multiline_open = true;
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new(format!("cmd-send-1-{tab_id}"))
+                                .primary()
+                                .xsmall()
+                                .icon(IconName::Play)
+                                .label("发送")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.dispatch_multiline_cmd(tab_id, window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new(format!("cmd-qopen-{tab_id}"))
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Zap)
+                                .tooltip("打开快捷命令库")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.right_tool = RightToolSection::Snippets;
+                                    this.right_drawer_open = true;
+                                    cx.notify();
+                                })),
+                        ),
                 )
                 .into_any_element();
         }

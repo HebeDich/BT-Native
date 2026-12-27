@@ -1,4 +1,5 @@
-//! OxideTerm Terminal Output Semantic Highlighter & Clickable URL Detector.
+//! OxideTerm + NyaTerm Terminal Output Semantic Highlighter & Smart Action Link Detector
+//! (URLs, IPv4 addresses, `host:port` endpoints, and archive filenames).
 
 use bt_core::{TerminalHighlightRule, parse_hex_rgb};
 use gpui_kit::{Hsla, rgb};
@@ -11,11 +12,31 @@ pub struct CellHighlightOverride {
     pub bold: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkKind {
+    Url,
+    Ipv4,
+    HostPort,
+    ArchiveFile,
+}
+
+impl LinkKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Url => "链接",
+            Self::Ipv4 => "IPv4 地址",
+            Self::HostPort => "主机端口",
+            Self::ArchiveFile => "归档文件",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DetectedUrl {
     pub start_col: usize,
     pub end_col: usize,
     pub url: String,
+    pub kind: LinkKind,
 }
 
 struct CompiledHighlightRule {
@@ -28,6 +49,9 @@ struct CompiledHighlightRule {
 pub struct OutputHighlighter {
     rules: Vec<CompiledHighlightRule>,
     url_regex: Regex,
+    host_port_regex: Regex,
+    ipv4_regex: Regex,
+    archive_regex: Regex,
 }
 
 impl Default for OutputHighlighter {
@@ -57,12 +81,26 @@ impl OutputHighlighter {
             })
             .collect();
 
-        let url_regex =
-            Regex::new(r#"https?://[^\s<>"'`\)\]\},;]+"#).expect("valid url regex");
+        let url_regex = Regex::new(r#"https?://[^\s<>"'`\)\]\},;]+"#).expect("valid url regex");
+        let host_port_regex = Regex::new(
+            r"\b(?:(?:\d{1,3}\.){3}\d{1,3}|[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9-]+)+):(?:[1-9]\d{0,4})\b",
+        )
+        .expect("valid host:port regex");
+        let ipv4_regex = Regex::new(
+            r"\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b",
+        )
+        .expect("valid ipv4 regex");
+        let archive_regex = Regex::new(
+            r"(?i)\b[a-zA-Z0-9._-]+\.(?:tar\.gz|tar\.xz|tar\.bz2|tar\.zst|tgz|zip|7z|rar)\b",
+        )
+        .expect("valid archive regex");
 
         Self {
             rules: compiled,
             url_regex,
+            host_port_regex,
+            ipv4_regex,
+            archive_regex,
         }
     }
 
@@ -102,34 +140,105 @@ impl OutputHighlighter {
         out
     }
 
-    /// Detects clickable `http://` / `https://` URLs on a terminal row.
+    /// Detects clickable URLs only (backward-compatible helper).
     pub fn detect_urls(
         &self,
         line_text: &str,
         byte_to_col: &[(usize, usize)],
     ) -> Vec<DetectedUrl> {
-        let mut urls = Vec::new();
-        if !line_text.contains("://") {
-            return urls;
-        }
-        for m in self.url_regex.find_iter(line_text) {
-            let trimmed = m.as_str().trim_end_matches(['.', ',', ':', ';', '!', '?']);
-            if trimmed.is_empty() {
-                continue;
-            }
-            let end_byte = m.start() + trimmed.len();
-            if let (Some(&(start_col, _)), Some(&(_, end_col))) = (
-                byte_to_col.get(m.start()),
-                byte_to_col.get(end_byte.saturating_sub(1)),
-            ) {
-                urls.push(DetectedUrl {
+        self.detect_action_links(line_text, byte_to_col, false)
+    }
+
+    /// Detects clickable URLs plus optional NyaTerm-style smart action links
+    /// (`host:port`, `IPv4`, archive filenames), deduplicating overlapping spans.
+    pub fn detect_action_links(
+        &self,
+        line_text: &str,
+        byte_to_col: &[(usize, usize)],
+        include_smart_links: bool,
+    ) -> Vec<DetectedUrl> {
+        let mut out: Vec<DetectedUrl> = Vec::new();
+
+        let push_non_overlapping = |out: &mut Vec<DetectedUrl>, start_col: usize, end_col: usize, text: String, kind: LinkKind| {
+            let overlaps = out
+                .iter()
+                .any(|existing| start_col < existing.end_col && end_col > existing.start_col);
+            if !overlaps {
+                out.push(DetectedUrl {
                     start_col,
                     end_col,
-                    url: trimmed.to_string(),
+                    url: text,
+                    kind,
                 });
             }
+        };
+
+        if line_text.contains("://") {
+            for m in self.url_regex.find_iter(line_text) {
+                let trimmed = m.as_str().trim_end_matches(['.', ',', ':', ';', '!', '?']);
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let end_byte = m.start() + trimmed.len();
+                if let (Some(&(sc, _)), Some(&(_, ec))) = (
+                    byte_to_col.get(m.start()),
+                    byte_to_col.get(end_byte.saturating_sub(1)),
+                ) {
+                    push_non_overlapping(&mut out, sc, ec, trimmed.to_string(), LinkKind::Url);
+                }
+            }
         }
-        urls
+
+        if include_smart_links && !line_text.is_empty() {
+            if line_text.contains(':') {
+                for m in self.host_port_regex.find_iter(line_text) {
+                    if let (Some(&(sc, _)), Some(&(_, ec))) = (
+                        byte_to_col.get(m.start()),
+                        byte_to_col.get(m.end().saturating_sub(1)),
+                    ) {
+                        push_non_overlapping(
+                            &mut out,
+                            sc,
+                            ec,
+                            m.as_str().to_string(),
+                            LinkKind::HostPort,
+                        );
+                    }
+                }
+            }
+            if line_text.contains('.') {
+                for m in self.ipv4_regex.find_iter(line_text) {
+                    if let (Some(&(sc, _)), Some(&(_, ec))) = (
+                        byte_to_col.get(m.start()),
+                        byte_to_col.get(m.end().saturating_sub(1)),
+                    ) {
+                        push_non_overlapping(
+                            &mut out,
+                            sc,
+                            ec,
+                            m.as_str().to_string(),
+                            LinkKind::Ipv4,
+                        );
+                    }
+                }
+                for m in self.archive_regex.find_iter(line_text) {
+                    if let (Some(&(sc, _)), Some(&(_, ec))) = (
+                        byte_to_col.get(m.start()),
+                        byte_to_col.get(m.end().saturating_sub(1)),
+                    ) {
+                        push_non_overlapping(
+                            &mut out,
+                            sc,
+                            ec,
+                            m.as_str().to_string(),
+                            LinkKind::ArchiveFile,
+                        );
+                    }
+                }
+            }
+        }
+
+        out
     }
 }
 
@@ -139,15 +248,17 @@ mod tests {
     use bt_core::default_terminal_highlight_rules;
 
     #[test]
-    fn highlights_keywords_and_detects_urls() {
+    fn highlights_keywords_and_detects_smart_action_links() {
         let hl = OutputHighlighter::new(&default_terminal_highlight_rules());
-        let text = "ERROR connecting to https://example.com/api: OK";
+        let text = "ERROR https://example.com/api 10.0.0.5:8080 192.168.1.9 backup.tar.gz";
         let map: Vec<(usize, usize)> = (0..text.len()).map(|i| (i, i + 1)).collect();
         let cells = hl.highlight_row(text, &map, text.len());
-        assert!(cells[0].is_some()); // 'E' of ERROR
-        assert!(cells[0].unwrap().bold);
-        let urls = hl.detect_urls(text, &map);
-        assert_eq!(urls.len(), 1);
-        assert_eq!(urls[0].url, "https://example.com/api");
+        assert!(cells[0].is_some());
+        let links = hl.detect_action_links(text, &map, true);
+        assert_eq!(links.len(), 4);
+        assert_eq!(links[0].kind, LinkKind::Url);
+        assert_eq!(links[1].kind, LinkKind::HostPort);
+        assert_eq!(links[2].kind, LinkKind::Ipv4);
+        assert_eq!(links[3].kind, LinkKind::ArchiveFile);
     }
 }

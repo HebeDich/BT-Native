@@ -32,8 +32,9 @@ use tokio::runtime::Handle as TokioHandle;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
+use crate::cache::{RowDecorationCache, TerminalVisibility, TerminalWorkPolicy};
 use crate::emulator::{RenderCell, TerminalEmulator, encode_special_keystroke_with_options};
-use crate::highlight::{DetectedUrl, OutputHighlighter};
+use crate::highlight::{DetectedUrl, LinkKind, OutputHighlighter};
 use crate::palette::TerminalPalette;
 use crate::recorder::CastRecording;
 use crate::transfer::{TransferDetector, TransferTrigger, ZMODEM_CANCEL_SEQ};
@@ -73,6 +74,10 @@ pub enum TerminalActionEvent {
         y: f32,
         hovered_url: Option<String>,
         has_selection: bool,
+    },
+    ActionLinkClicked {
+        kind: LinkKind,
+        value: String,
     },
     TriggerFired(FiredTrigger),
 }
@@ -126,6 +131,12 @@ pub struct TerminalViewOptions {
     pub backspace_seq: TerminalBackspaceSeq,
     pub delete_seq: TerminalDeleteSeq,
     pub semantic_highlight: bool,
+    pub show_gutter_line_numbers: bool,
+    pub show_gutter_timestamps: bool,
+    pub action_links: bool,
+    pub autocomplete: bool,
+    pub sync_output: bool,
+    pub large_output_guard: bool,
 }
 
 impl TerminalViewOptions {
@@ -161,6 +172,12 @@ impl TerminalViewOptions {
             backspace_seq: settings.terminal_backspace_seq,
             delete_seq: settings.terminal_delete_seq,
             semantic_highlight: settings.terminal_semantic_highlight,
+            show_gutter_line_numbers: settings.terminal_show_gutter_line_numbers,
+            show_gutter_timestamps: settings.terminal_show_gutter_timestamps,
+            action_links: settings.terminal_action_links,
+            autocomplete: settings.terminal_autocomplete,
+            sync_output: settings.terminal_sync_output,
+            large_output_guard: settings.terminal_large_output_guard,
         }
     }
 }
@@ -173,6 +190,11 @@ pub struct TerminalView {
     opts: TerminalViewOptions,
     resolved_font_family: Option<SharedString>,
     highlighter: Arc<OutputHighlighter>,
+    row_cache: Arc<Mutex<RowDecorationCache>>,
+    cache_generation: u64,
+    visibility: TerminalVisibility,
+    visibility_atomic: Arc<std::sync::atomic::AtomicU8>,
+    large_output_guard_atomic: Arc<std::sync::atomic::AtomicBool>,
     trigger_engine: Arc<Mutex<TriggerEngine>>,
     pending_triggers: Arc<Mutex<Vec<FiredTrigger>>>,
     metrics: Arc<Mutex<CellMetrics>>,
@@ -225,6 +247,7 @@ impl TerminalView {
             event_bus,
             Some(reply_tx),
         ));
+        emulator.set_sync_output_enabled(settings.terminal_sync_output);
         let dirty_flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let output_notified = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let transfer_sink: Arc<Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>> =
@@ -236,6 +259,9 @@ impl TerminalView {
         let resolved = Some(resolve_installed_mono_font(&opts.font_family, cx));
         let highlighter = Arc::new(OutputHighlighter::new(&settings.terminal_highlight_rules));
         let trigger_engine = Arc::new(Mutex::new(TriggerEngine::new(&settings.terminal_triggers)));
+        let visibility_atomic = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let large_output_guard_atomic =
+            Arc::new(std::sync::atomic::AtomicBool::new(opts.large_output_guard));
 
         // Forward terminal DA1/DSR query responses (`TermEvent::PtyWrite`) back to transport
         cx.spawn(async move |this, cx| {
@@ -265,16 +291,32 @@ impl TerminalView {
         })
         .detach();
 
-        // 60Hz dirty-check, bell & trigger poller
+        // Adaptive 60Hz/30Hz dirty-check, large-output coalescer, bell & trigger poller
         let dirty_poll = dirty_flag.clone();
         let out_poll = output_notified.clone();
         let pending_poll = pending_transfer.clone();
         let trig_poll = pending_triggers.clone();
         let emu_poll = emulator.clone();
+        let vis_poll = visibility_atomic.clone();
+        let guard_poll = large_output_guard_atomic.clone();
         cx.spawn(async move |this, cx| {
+            let mut prev_bytes = 0u64;
             loop {
+                let cur_bytes = emu_poll.output_bytes_total();
+                let burst = cur_bytes.saturating_sub(prev_bytes);
+                prev_bytes = cur_bytes;
+                let vis_code = vis_poll.load(std::sync::atomic::Ordering::Relaxed);
+                let burst_guard = guard_poll.load(std::sync::atomic::Ordering::Relaxed);
+                // Background tabs sleep 200ms; visible tabs coalesce bursts > 64 KiB when guard enabled
+                let sleep_ms = if vis_code == 2 {
+                    200
+                } else if burst_guard && burst > 65_536 {
+                    40
+                } else {
+                    16
+                };
                 cx.background_executor()
-                    .timer(Duration::from_millis(16))
+                    .timer(Duration::from_millis(sleep_ms))
                     .await;
                 let maybe_ev = pending_poll.lock().take();
                 let fired = {
@@ -291,6 +333,7 @@ impl TerminalView {
 
                 if is_dirty || maybe_ev.is_some() || !fired.is_empty() || bell_rang || has_new_out {
                     let res = this.update(cx, |view, cx| {
+                        let policy = TerminalWorkPolicy::for_visibility(view.visibility);
                         if let Some(ev) = maybe_ev {
                             cx.emit(ev);
                         }
@@ -309,7 +352,7 @@ impl TerminalView {
                         if has_new_out {
                             cx.emit(TerminalActionEvent::NewOutput);
                         }
-                        if is_dirty || bell_rang {
+                        if (is_dirty || bell_rang) && policy.surface_notify {
                             cx.notify();
                         }
                     });
@@ -366,6 +409,11 @@ impl TerminalView {
             opts,
             resolved_font_family: resolved,
             highlighter,
+            row_cache: Arc::new(Mutex::new(RowDecorationCache::default())),
+            cache_generation: 1,
+            visibility: TerminalVisibility::VisibleActive,
+            visibility_atomic,
+            large_output_guard_atomic,
             trigger_engine,
             pending_triggers,
             metrics: Arc::new(Mutex::new(CellMetrics {
@@ -398,12 +446,44 @@ impl TerminalView {
     pub fn apply_settings(&mut self, settings: &AppSettings, cx: &mut Context<Self>) {
         let new_opts = TerminalViewOptions::from_settings(settings);
         self.resolved_font_family = Some(resolve_installed_mono_font(&new_opts.font_family, cx));
+        self.emulator
+            .set_sync_output_enabled(new_opts.sync_output);
+        self.large_output_guard_atomic.store(
+            new_opts.large_output_guard,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         self.opts = new_opts;
         self.highlighter = Arc::new(OutputHighlighter::new(&settings.terminal_highlight_rules));
+        self.cache_generation = self.cache_generation.wrapping_add(1);
+        self.row_cache.lock().clear();
         self.trigger_engine
             .lock()
             .update_rules(&settings.terminal_triggers);
         cx.notify();
+    }
+
+    pub fn set_visibility(&mut self, visibility: TerminalVisibility, cx: &mut Context<Self>) {
+        if self.visibility != visibility {
+            self.visibility = visibility;
+            let code = match visibility {
+                TerminalVisibility::VisibleActive => 0,
+                TerminalVisibility::VisibleInactive => 1,
+                TerminalVisibility::Background => 2,
+            };
+            self.visibility_atomic
+                .store(code, std::sync::atomic::Ordering::Relaxed);
+            if visibility != TerminalVisibility::Background {
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn recent_output_text(&self, max_lines: usize) -> String {
+        self.emulator.recent_output_text(max_lines)
+    }
+
+    pub fn is_alt_screen(&self) -> bool {
+        self.emulator.is_alt_screen()
     }
 
     pub fn set_broadcast_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
@@ -656,15 +736,19 @@ impl TerminalView {
         (col, row, in_gutter)
     }
 
-    fn url_at_cell(&self, col: usize, row: usize) -> Option<(usize, usize, String)> {
+    fn link_at_cell(&self, col: usize, row: usize) -> Option<(usize, usize, String, LinkKind)> {
         let m = self.metrics.lock();
         let row_urls = m.row_urls.get(row)?;
         for u in row_urls {
             if col >= u.start_col && col < u.end_col {
-                return Some((u.start_col, u.end_col, u.url.clone()));
+                return Some((u.start_col, u.end_col, u.url.clone(), u.kind));
             }
         }
         None
+    }
+
+    fn url_at_cell(&self, col: usize, row: usize) -> Option<(usize, usize, String)> {
+        self.link_at_cell(col, row).map(|(s, e, u, _)| (s, e, u))
     }
 
     fn handle_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
@@ -814,13 +898,20 @@ impl TerminalView {
                 }
             }
 
-            // Clickable URL opening
+            // Clickable URL / Smart Action Link opening
             let mod_ok = !self.opts.link_require_modifier
                 || event.modifiers.control
                 || event.modifiers.platform;
             if mod_ok && event.click_count == 1 {
-                if let Some((_, _, url)) = self.url_at_cell(col, row) {
-                    let _ = open::that(&url);
+                if let Some((_, _, target, kind)) = self.link_at_cell(col, row) {
+                    if kind == LinkKind::Url {
+                        let _ = open::that(&target);
+                    } else {
+                        cx.emit(TerminalActionEvent::ActionLinkClicked {
+                            kind,
+                            value: target,
+                        });
+                    }
                     return;
                 }
             }
@@ -1035,6 +1126,8 @@ impl Render for TerminalView {
         let font_family = self.resolved_font_family();
         let font_family_pre = font_family.clone();
         let highlighter = self.highlighter.clone();
+        let row_cache = self.row_cache.clone();
+        let cache_gen = self.cache_generation;
         let hovered_url = self.hovered_url.clone();
         let cursor_blink_visible = !opts.cursor_blink || self.cursor_blink_on;
         let visual_bell_active = self
@@ -1097,7 +1190,9 @@ impl Render for TerminalView {
                         .max(opts_pre.font_size + 4.0);
 
                     let has_blocks = opts_pre.command_marks && !emu.command_blocks().is_empty();
-                    let gutter_w = if has_blocks { 16.0 } else { 0.0 };
+                    let gutter_w = (if has_blocks { 16.0 } else { 0.0 })
+                        + (if opts_pre.show_gutter_line_numbers { 38.0 } else { 0.0 })
+                        + (if opts_pre.show_gutter_timestamps { 58.0 } else { 0.0 });
 
                     let avail_w = (f32::from(bounds.size.width) - pad_x * 2.0 - gutter_w - 6.0)
                         .max(cell_w * 20.0);
@@ -1182,6 +1277,82 @@ impl Render for TerminalView {
                     for (row_idx, row_cells) in rows.iter_mut().enumerate() {
                         let y = origin_y + (row_idx as f32) * cell_h;
                         let abs_line = snap.row_abs_lines.get(row_idx).copied().unwrap_or(0);
+
+                        // Optional Line-Number & Timestamp Gutter (NyaTerm-style left rail)
+                        if opts.show_gutter_line_numbers || opts.show_gutter_timestamps {
+                            let mut gx_cur = f32::from(bounds.origin.x) + pad_x;
+                            let muted_fg = palette.foreground.opacity(0.42);
+                            if opts.show_gutter_timestamps {
+                                if let Some(Some(packed)) = snap.row_timestamps.get(row_idx) {
+                                    let hh = packed / 10000;
+                                    let mm = (packed / 100) % 100;
+                                    let ss = packed % 100;
+                                    let ts_lbl = format!("{hh:02}:{mm:02}:{ss:02}");
+                                    let run = build_text_run(
+                                        ts_lbl.len(),
+                                        &font_family,
+                                        &opts.cjk_font_family,
+                                        400,
+                                        muted_fg,
+                                        false,
+                                        false,
+                                        false,
+                                        false,
+                                    );
+                                    let shaped = window.text_system().shape_line(
+                                        SharedString::from(ts_lbl),
+                                        px((opts.font_size - 2.5).max(9.0)),
+                                        &[run],
+                                        None,
+                                    );
+                                    let _ = shaped.paint(
+                                        point(px(gx_cur), px(y + 1.0)),
+                                        px(cell_h),
+                                        TextAlign::Left,
+                                        None,
+                                        window,
+                                        cx,
+                                    );
+                                }
+                                gx_cur += 58.0;
+                            }
+                            if opts.show_gutter_line_numbers {
+                                let ln_lbl = format!("{:>4}", abs_line + 1);
+                                let run = build_text_run(
+                                    ln_lbl.len(),
+                                    &font_family,
+                                    &opts.cjk_font_family,
+                                    400,
+                                    muted_fg,
+                                    false,
+                                    false,
+                                    false,
+                                    false,
+                                );
+                                let shaped = window.text_system().shape_line(
+                                    SharedString::from(ln_lbl),
+                                    px((opts.font_size - 2.0).max(9.0)),
+                                    &[run],
+                                    None,
+                                );
+                                let _ = shaped.paint(
+                                    point(px(gx_cur), px(y + 1.0)),
+                                    px(cell_h),
+                                    TextAlign::Left,
+                                    None,
+                                    window,
+                                    cx,
+                                );
+                            }
+                            // Hairline separator between gutter and terminal cells
+                            window.paint_quad(fill(
+                                Bounds {
+                                    origin: point(px(origin_x - 3.0), px(y)),
+                                    size: size(px(1.0), px(cell_h)),
+                                },
+                                palette.foreground.opacity(0.10),
+                            ));
+                        }
 
                         // OxideTerm Command Marks gutter & folded output pill
                         if opts.command_marks && !snap.command_blocks.is_empty() {
@@ -1317,12 +1488,28 @@ impl Render for TerminalView {
                             }
                         }
 
-                        let row_urls = highlighter.detect_urls(&row_text, &byte_to_col);
-                        let hl_overrides = if opts.semantic_highlight {
-                            highlighter.highlight_row(&row_text, &byte_to_col, snap.cols)
-                        } else {
-                            Vec::new()
-                        };
+                        let row_key = RowDecorationCache::row_key(
+                            &row_text,
+                            snap.cols,
+                            cache_gen,
+                            opts.semantic_highlight,
+                            opts.action_links,
+                        );
+                        let cached_dec = row_cache.lock().get_or_build(row_key, || {
+                            let links = highlighter.detect_action_links(
+                                &row_text,
+                                &byte_to_col,
+                                opts.action_links,
+                            );
+                            let hl = if opts.semantic_highlight {
+                                highlighter.highlight_row(&row_text, &byte_to_col, snap.cols)
+                            } else {
+                                Vec::new()
+                            };
+                            (hl, links)
+                        });
+                        let hl_overrides = cached_dec.highlights;
+                        let row_urls: Vec<DetectedUrl> = cached_dec.links.to_vec();
                         all_row_urls[row_idx] = row_urls;
 
                         // Pass A: Cell backgrounds, search highlights, semantic highlight bg & selection quads
@@ -1666,7 +1853,7 @@ impl Render for TerminalView {
                             }
                         }
 
-                        // 4. Inline IME Composition Preedit Box at Cursor
+                        // 4. Native Anchor-Aligned GPUI IME Preedit (clamped inside viewport + 2px underline + beam caret)
                         if !ime_preedit.is_empty() {
                             let run = build_text_run(
                                 ime_preedit.len(),
@@ -1676,7 +1863,7 @@ impl Render for TerminalView {
                                 palette.foreground,
                                 false,
                                 false,
-                                true,
+                                false,
                                 false,
                             );
                             let shaped = window.text_system().shape_line(
@@ -1685,29 +1872,40 @@ impl Render for TerminalView {
                                 &[run],
                                 None,
                             );
-                            let pre_w = f32::from(shaped.width) + 8.0;
+                            let vp_left = f32::from(bounds.origin.x) + pad_x;
+                            let vp_right = f32::from(bounds.origin.x) + f32::from(bounds.size.width) - pad_x;
+                            let pre_w = (f32::from(shaped.width) + 6.0).min((vp_right - vp_left).max(cell_w));
+                            let pre_x = cx_px.min((vp_right - pre_w).max(vp_left));
                             let pre_bounds = Bounds {
-                                origin: point(px(cx_px), px(cy_px)),
+                                origin: point(px(pre_x), px(cy_px)),
                                 size: size(px(pre_w), px(cell_h)),
                             };
                             window.paint_quad(fill(pre_bounds, palette.background));
-                            paint_rect_outline(
-                                window,
-                                cx_px,
-                                cy_px,
-                                pre_w,
-                                cell_h,
-                                1.0,
+                            // Crisp 2px accent underline
+                            window.paint_quad(fill(
+                                Bounds {
+                                    origin: point(px(pre_x), px(cy_px + cell_h - 2.0)),
+                                    size: size(px(pre_w), px(2.0)),
+                                },
                                 palette.cursor,
-                            );
+                            ));
                             let _ = shaped.paint(
-                                point(px(cx_px + 4.0), px(cy_px)),
+                                point(px(pre_x + 2.0), px(cy_px)),
                                 px(cell_h),
                                 TextAlign::Left,
                                 None,
                                 window,
                                 cx,
                             );
+                            // Crisp 2px insertion beam at end of composition text
+                            let beam_x = (pre_x + 2.0 + f32::from(shaped.width)).min(pre_x + pre_w - 2.0);
+                            window.paint_quad(fill(
+                                Bounds {
+                                    origin: point(px(beam_x), px(cy_px + 1.0)),
+                                    size: size(px(2.0), px((cell_h - 3.0).max(6.0))),
+                                },
+                                palette.cursor,
+                            ));
                         }
                     }
 

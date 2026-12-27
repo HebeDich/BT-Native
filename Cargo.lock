@@ -993,15 +993,17 @@ dependencies = [
 
 [[package]]
 name = "bt-app"
-version = "0.1.3"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "bt-core",
  "bt-proxy",
  "bt-terminal",
  "chrono",
+ "flate2",
  "gpui-kit",
  "gpui-webview",
+ "image",
  "jiff 1.1.1",
  "open",
  "regex",
@@ -1012,12 +1014,13 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "windows 0.62.2",
+ "winreg",
  "wry",
 ]
 
 [[package]]
 name = "bt-core"
-version = "0.1.3"
+version = "0.1.5"
 dependencies = [
  "aes 0.8.4",
  "async-trait",
@@ -1029,10 +1032,15 @@ dependencies = [
  "directories",
  "ecb",
  "encoding_rs",
+ "flate2",
  "futures-util",
  "hex",
+ "hmac 0.12.1",
+ "image",
  "md-5 0.10.6",
  "parking_lot",
+ "quick-xml",
+ "rand 0.8.8",
  "regex",
  "reqwest",
  "rusqlite",
@@ -1040,6 +1048,7 @@ dependencies = [
  "russh-sftp",
  "serde",
  "serde_json",
+ "sha1",
  "sha2 0.10.9",
  "thiserror 2.0.21",
  "tokio",
@@ -1050,7 +1059,7 @@ dependencies = [
 
 [[package]]
 name = "bt-proxy"
-version = "0.1.3"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "axum",
@@ -1071,7 +1080,7 @@ dependencies = [
 
 [[package]]
 name = "bt-terminal"
-version = "0.1.3"
+version = "0.1.5"
 dependencies = [
  "alacritty_terminal",
  "anyhow",

@@ -3,18 +3,23 @@
 //! `SshShellTransport` implements `SessionTransport` so SSH sessions share the exact same
 //! interface as future OxideTerm transports (Local PTY, Docker, Mosh, Serial).
 
+use std::borrow::Cow;
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use parking_lot::Mutex;
-use russh::client::{self, Handle, Handler};
-use russh::keys::{PrivateKeyWithHashAlg, decode_secret_key};
-use russh::{ChannelMsg, Disconnect};
+use russh::client::{self, Handle, Handler, KeyboardInteractiveAuthResponse, Msg};
+use russh::keys::{
+    Algorithm, EcdsaCurve, HashAlg, PrivateKeyWithHashAlg, PublicKey, decode_secret_key,
+};
+use russh::{Channel, ChannelMsg, ChannelStream, Disconnect, Preferred, cipher, kex, mac};
 use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::FileAttributes;
-use tokio::sync::{broadcast, mpsc};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc};
 use uuid::Uuid;
 
 use crate::crypto::md5_hex;
@@ -25,51 +30,349 @@ use crate::extension::{
 use crate::models::{HostTelemetry, ProxyInfo, RemoteDirEntry, RemoteUser, SshAuthType, SshHostInfo};
 use crate::proxy::connect_via_proxy;
 
-struct SshClientHandler;
+/// SSH negotiation preset inspired by NyaTerm's per-connection algorithm preferences.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum SshAlgorithmMode {
+    /// Modern strong defaults (`russh::Preferred::DEFAULT`).
+    #[default]
+    Standard,
+    /// Broad compatibility with older OpenSSH / CentOS 7 / Dropbear / switches.
+    Compatible,
+    /// Maximum legacy compatibility (includes `diffie-hellman-group1-sha1`, `3des-cbc`, `ssh-rsa`).
+    Legacy,
+}
+
+impl SshAlgorithmMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Standard => "安全标准",
+            Self::Compatible => "兼容模式",
+            Self::Legacy => "老旧设备",
+        }
+    }
+
+    pub fn to_preferred(self) -> Preferred {
+        match self {
+            Self::Standard => Preferred::DEFAULT,
+            Self::Compatible => Preferred {
+                kex: Cow::Owned(vec![
+                    kex::CURVE25519,
+                    kex::CURVE25519_PRE_RFC_8731,
+                    kex::ECDH_SHA2_NISTP256,
+                    kex::ECDH_SHA2_NISTP384,
+                    kex::ECDH_SHA2_NISTP521,
+                    kex::DH_G16_SHA512,
+                    kex::DH_G14_SHA256,
+                    kex::DH_GEX_SHA256,
+                    kex::DH_G14_SHA1,
+                    kex::DH_GEX_SHA1,
+                    kex::EXTENSION_SUPPORT_AS_CLIENT,
+                    kex::EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT,
+                ]),
+                key: Cow::Owned(vec![
+                    Algorithm::Ed25519,
+                    Algorithm::Ecdsa {
+                        curve: EcdsaCurve::NistP256,
+                    },
+                    Algorithm::Ecdsa {
+                        curve: EcdsaCurve::NistP384,
+                    },
+                    Algorithm::Rsa {
+                        hash: Some(HashAlg::Sha512),
+                    },
+                    Algorithm::Rsa {
+                        hash: Some(HashAlg::Sha256),
+                    },
+                    Algorithm::Rsa { hash: None },
+                    Algorithm::Ecdsa {
+                        curve: EcdsaCurve::NistP521,
+                    },
+                ]),
+                cipher: Cow::Owned(vec![
+                    cipher::CHACHA20_POLY1305,
+                    cipher::AES_256_GCM,
+                    cipher::AES_256_CTR,
+                    cipher::AES_192_CTR,
+                    cipher::AES_128_CTR,
+                    cipher::AES_256_CBC,
+                    cipher::AES_192_CBC,
+                    cipher::AES_128_CBC,
+                ]),
+                mac: Cow::Owned(vec![
+                    mac::HMAC_SHA512_ETM,
+                    mac::HMAC_SHA256_ETM,
+                    mac::HMAC_SHA512,
+                    mac::HMAC_SHA256,
+                    mac::HMAC_SHA1_ETM,
+                    mac::HMAC_SHA1,
+                ]),
+                ..Preferred::DEFAULT
+            },
+            Self::Legacy => Preferred {
+                kex: Cow::Owned(vec![
+                    kex::CURVE25519,
+                    kex::CURVE25519_PRE_RFC_8731,
+                    kex::ECDH_SHA2_NISTP256,
+                    kex::DH_G14_SHA256,
+                    kex::DH_GEX_SHA256,
+                    kex::DH_G14_SHA1,
+                    kex::DH_GEX_SHA1,
+                    kex::DH_G1_SHA1,
+                    kex::EXTENSION_SUPPORT_AS_CLIENT,
+                ]),
+                key: Cow::Owned(vec![
+                    Algorithm::Ed25519,
+                    Algorithm::Rsa {
+                        hash: Some(HashAlg::Sha512),
+                    },
+                    Algorithm::Rsa {
+                        hash: Some(HashAlg::Sha256),
+                    },
+                    Algorithm::Rsa { hash: None },
+                    Algorithm::Ecdsa {
+                        curve: EcdsaCurve::NistP256,
+                    },
+                ]),
+                cipher: Cow::Owned(vec![
+                    cipher::CHACHA20_POLY1305,
+                    cipher::AES_256_GCM,
+                    cipher::AES_256_CTR,
+                    cipher::AES_128_CTR,
+                    cipher::AES_256_CBC,
+                    cipher::AES_128_CBC,
+                ]),
+                mac: Cow::Owned(vec![
+                    mac::HMAC_SHA256_ETM,
+                    mac::HMAC_SHA256,
+                    mac::HMAC_SHA1_ETM,
+                    mac::HMAC_SHA1,
+                ]),
+                ..Preferred::DEFAULT
+            },
+        }
+    }
+}
+
+/// Host key verification policy (TOFU / Strict / AcceptAll).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum KnownHostPolicy {
+    #[default]
+    TrustOnFirstUse,
+    Strict,
+    AcceptAll,
+}
+
+impl KnownHostPolicy {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TrustOnFirstUse => "首次信任 (TOFU)",
+            Self::Strict => "严格校验",
+            Self::AcceptAll => "全部允许",
+        }
+    }
+}
+
+/// Recorded SSH host key fingerprint for `known_hosts` verification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KnownHostRecord {
+    pub host_port: String,
+    pub algorithm: String,
+    pub fingerprint: String,
+    pub first_seen_at: i64,
+    pub last_seen_at: i64,
+}
+
+/// Extra options passed when establishing an SSH2 session.
+#[derive(Clone, Default)]
+pub struct SshConnectOptions {
+    pub algorithm_mode: SshAlgorithmMode,
+    pub keepalive_secs: u64,
+    pub otp_code: Option<String>,
+    pub known_host_policy: KnownHostPolicy,
+    /// Expected SHA-256 fingerprint for this `host:port`, if previously recorded.
+    pub expected_fingerprint: Option<String>,
+}
+
+/// Incoming remote-forwarded TCP channel opened by the SSH server (`-R` tunnel).
+pub struct RemoteForwardedChannel {
+    pub channel: Channel<Msg>,
+    pub connected_address: String,
+    pub connected_port: u32,
+}
+
+struct SshClientHandler {
+    policy: KnownHostPolicy,
+    expected_fp: Option<String>,
+    observed_key: Arc<Mutex<Option<(String, String)>>>,
+    forwarded_tx: mpsc::UnboundedSender<RemoteForwardedChannel>,
+}
 
 impl Handler for SshClientHandler {
     type Error = russh::Error;
 
     async fn check_server_key(
         &mut self,
-        _server_public_key: &russh::keys::PublicKey,
+        server_public_key: &PublicKey,
     ) -> std::result::Result<bool, Self::Error> {
-        // Multi-server management defaults to TOFU/accept (extensible to known_hosts verification).
-        Ok(true)
+        let alg = server_public_key.algorithm().to_string();
+        let fp = server_public_key.fingerprint(HashAlg::Sha256).to_string();
+        *self.observed_key.lock() = Some((alg, fp.clone()));
+
+        match self.policy {
+            KnownHostPolicy::AcceptAll => Ok(true),
+            KnownHostPolicy::TrustOnFirstUse => match &self.expected_fp {
+                Some(expected) if !expected.is_empty() => Ok(expected == &fp),
+                _ => Ok(true),
+            },
+            KnownHostPolicy::Strict => match &self.expected_fp {
+                Some(expected) if !expected.is_empty() => Ok(expected == &fp),
+                _ => Ok(false),
+            },
+        }
+    }
+
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: Channel<Msg>,
+        connected_address: &str,
+        connected_port: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        _session: &mut client::Session,
+    ) -> std::result::Result<(), Self::Error> {
+        let _ = self.forwarded_tx.send(RemoteForwardedChannel {
+            channel,
+            connected_address: connected_address.to_string(),
+            connected_port,
+        });
+        Ok(())
     }
 }
 
-/// Active authenticated SSH2 session handle capable of multiplexing shell, exec, and SFTP channels.
+/// Active authenticated SSH2 session handle capable of multiplexing shell, exec,
+/// SFTP, jump-host forwarding, and Local/Remote/Dynamic tunnels.
 pub struct SshClient {
-    handle: Arc<Handle<SshClientHandler>>,
+    handle: Arc<AsyncMutex<Handle<SshClientHandler>>>,
     host_info: SshHostInfo,
+    server_key: Option<(String, String)>,
+    forwarded_rx: Arc<AsyncMutex<mpsc::UnboundedReceiver<RemoteForwardedChannel>>>,
+    _jump_parents: Vec<Arc<SshClient>>,
 }
 
 impl SshClient {
     pub async fn connect(host: &SshHostInfo, proxy: Option<&ProxyInfo>) -> Result<Self> {
+        Self::connect_with_options(host, proxy, &[], SshConnectOptions::default()).await
+    }
+
+    /// Connects to `host`, optionally traversing an ordered chain of SSH jump hosts
+    /// (`jump_hosts = [(jump_host, jump_proxy), ...]`) with cycle detection and
+    /// configurable algorithm mode, host-key policy, keep-alive, and OTP keyboard-interactive auth.
+    pub async fn connect_with_options(
+        host: &SshHostInfo,
+        proxy: Option<&ProxyInfo>,
+        jump_hosts: &[(SshHostInfo, Option<ProxyInfo>)],
+        opts: SshConnectOptions,
+    ) -> Result<Self> {
+        // Cycle guard on jump chain
+        let mut seen_ids = HashSet::new();
+        if host.ssh_id > 0 {
+            seen_ids.insert(host.ssh_id);
+        }
+        for (jh, _) in jump_hosts {
+            if jh.ssh_id > 0 && !seen_ids.insert(jh.ssh_id) {
+                return Err(BtError::Ssh(format!(
+                    "检测到跳板机循环引用 (host_id={})",
+                    jh.ssh_id
+                )));
+            }
+        }
+
+        // Recursively establish jump chain if configured
+        let mut jump_parents: Vec<Arc<SshClient>> = Vec::new();
+        if !jump_hosts.is_empty() {
+            for (idx, (jh, jp)) in jump_hosts.iter().enumerate() {
+                let hop_opts = SshConnectOptions {
+                    algorithm_mode: opts.algorithm_mode,
+                    keepalive_secs: opts.keepalive_secs,
+                    otp_code: None,
+                    known_host_policy: KnownHostPolicy::AcceptAll,
+                    expected_fingerprint: None,
+                };
+                let hop = if idx == 0 {
+                    Box::pin(Self::connect_single_hop(jh, jp.as_ref(), None, hop_opts)).await?
+                } else {
+                    let prev = jump_parents.last().cloned();
+                    Box::pin(Self::connect_single_hop(jh, None, prev, hop_opts)).await?
+                };
+                jump_parents.push(Arc::new(hop));
+            }
+        }
+
+        let parent = jump_parents.last().cloned();
+        let mut client = Self::connect_single_hop(host, proxy, parent, opts).await?;
+        client._jump_parents = jump_parents;
+        Ok(client)
+    }
+
+    async fn connect_single_hop(
+        host: &SshHostInfo,
+        proxy: Option<&ProxyInfo>,
+        jump_parent: Option<Arc<SshClient>>,
+        opts: SshConnectOptions,
+    ) -> Result<Self> {
+        let keepalive = if opts.keepalive_secs == 0 {
+            25
+        } else {
+            opts.keepalive_secs.clamp(5, 300)
+        };
         let mut cfg = client::Config::default();
         cfg.inactivity_timeout = Some(Duration::from_secs(300));
-        cfg.keepalive_interval = Some(Duration::from_secs(25));
+        cfg.keepalive_interval = Some(Duration::from_secs(keepalive));
         cfg.keepalive_max = 3;
+        cfg.preferred = opts.algorithm_mode.to_preferred();
         let cfg = Arc::new(cfg);
 
-        let mut handle = match proxy {
-            Some(p) => {
-                let stream = connect_via_proxy(&host.host, host.port, p).await?;
-                client::connect_stream(cfg, stream, SshClientHandler)
-                    .await
-                    .map_err(|e| BtError::Ssh(format!("SSH handshake via proxy failed: {e}")))?
-            }
-            None => client::connect(cfg, (host.host.as_str(), host.port), SshClientHandler)
-                .await
-                .map_err(|e| BtError::Ssh(format!("SSH connect {}:{} failed: {e}", host.host, host.port)))?,
+        let observed_key = Arc::new(Mutex::new(None));
+        let (forwarded_tx, forwarded_rx) = mpsc::unbounded_channel();
+        let handler = SshClientHandler {
+            policy: opts.known_host_policy,
+            expected_fp: opts.expected_fingerprint.clone(),
+            observed_key: observed_key.clone(),
+            forwarded_tx,
         };
 
-        let authed = match host.auth_type {
+        let mut handle = if let Some(parent) = jump_parent {
+            let stream = parent
+                .open_direct_tcpip(&host.host, host.port, "127.0.0.1", 0)
+                .await?;
+            client::connect_stream(cfg, stream, handler)
+                .await
+                .map_err(|e| BtError::Ssh(format!("经由跳板机握手失败: {e}")))?
+        } else if let Some(p) = proxy {
+            let stream = connect_via_proxy(&host.host, host.port, p).await?;
+            client::connect_stream(cfg, stream, handler)
+                .await
+                .map_err(|e| BtError::Ssh(format!("经由代理握手失败: {e}")))?
+        } else {
+            client::connect(cfg, (host.host.as_str(), host.port), handler)
+                .await
+                .map_err(|e| {
+                    BtError::Ssh(format!(
+                        "SSH 连接 {}:{} 失败 (若为老旧主机请尝试切换兼容/老旧算法模式): {e}",
+                        host.host, host.port
+                    ))
+                })?
+        };
+
+        let mut authed = match host.auth_type {
             SshAuthType::Password => handle
                 .authenticate_password(host.username.clone(), host.password.clone())
                 .await
-                .map_err(|e| BtError::Ssh(format!("password auth failed: {e}")))?,
+                .map_err(|e| BtError::Ssh(format!("password auth failed: {e}")))?
+                .success(),
             SshAuthType::PrivateKey => {
                 let passphrase = if host.key_passphrase.is_empty() {
                     None
@@ -90,19 +393,65 @@ impl SshClient {
                     )
                     .await
                     .map_err(|e| BtError::Ssh(format!("public key auth failed: {e}")))?
+                    .success()
             }
         };
 
-        if !authed.success() {
+        // Keyboard-interactive fallback (handles PAM password & TOTP/OTP multifactor prompts)
+        if !authed && (!host.password.is_empty() || opts.otp_code.is_some()) {
+            if let Ok(mut resp) = handle
+                .authenticate_keyboard_interactive_start(host.username.clone(), None)
+                .await
+            {
+                for _ in 0..4 {
+                    match resp {
+                        KeyboardInteractiveAuthResponse::Success => {
+                            authed = true;
+                            break;
+                        }
+                        KeyboardInteractiveAuthResponse::Failure { .. } => break,
+                        KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
+                            let answers: Vec<String> = prompts
+                                .iter()
+                                .map(|p| {
+                                    let low = p.prompt.to_ascii_lowercase();
+                                    if (low.contains("verification")
+                                        || low.contains("otp")
+                                        || low.contains("token")
+                                        || low.contains("code")
+                                        || low.contains("authenticator"))
+                                        && opts.otp_code.is_some()
+                                    {
+                                        opts.otp_code.clone().unwrap_or_default()
+                                    } else {
+                                        host.password.clone()
+                                    }
+                                })
+                                .collect();
+                            match handle.authenticate_keyboard_interactive_respond(answers).await {
+                                Ok(next) => resp = next,
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if !authed {
             return Err(BtError::Ssh(format!(
                 "SSH authentication rejected for {}@{}:{}",
                 host.username, host.host, host.port
             )));
         }
 
+        let server_key = observed_key.lock().clone();
         Ok(Self {
-            handle: Arc::new(handle),
+            handle: Arc::new(AsyncMutex::new(handle)),
             host_info: host.clone(),
+            server_key,
+            forwarded_rx: Arc::new(AsyncMutex::new(forwarded_rx)),
+            _jump_parents: Vec::new(),
         })
     }
 
@@ -110,13 +459,74 @@ impl SshClient {
         &self.host_info
     }
 
-    /// Tests SSH connectivity & authentication, returning round-trip latency (ms) and remote `uname -sn`.
-    pub async fn test_connection(
+    /// Returns observed `(algorithm, SHA256:...)` server host key after handshake.
+    pub fn server_key_fingerprint(&self) -> Option<(String, String)> {
+        self.server_key.clone()
+    }
+
+    /// Opens a `direct-tcpip` stream through this SSH session (used by `-L`, `-D` tunnels & Jump Hosts).
+    pub async fn open_direct_tcpip(
+        &self,
+        target_host: &str,
+        target_port: u16,
+        originator_address: &str,
+        originator_port: u16,
+    ) -> Result<ChannelStream<Msg>> {
+        let handle = self.handle.lock().await;
+        let ch = handle
+            .channel_open_direct_tcpip(
+                target_host,
+                target_port as u32,
+                originator_address,
+                originator_port as u32,
+            )
+            .await
+            .map_err(|e| {
+                BtError::Ssh(format!(
+                    "direct-tcpip {target_host}:{target_port} failed: {e}"
+                ))
+            })?;
+        Ok(ch.into_stream())
+    }
+
+    /// Requests remote TCP port forwarding (`-R`) on the SSH server. Returns the bound remote port.
+    pub async fn request_remote_forward(&self, bind_host: &str, bind_port: u16) -> Result<u16> {
+        let mut handle = self.handle.lock().await;
+        let port = handle
+            .tcpip_forward(bind_host, bind_port as u32)
+            .await
+            .map_err(|e| {
+                BtError::Ssh(format!(
+                    "remote tcpip_forward {bind_host}:{bind_port} failed: {e}"
+                ))
+            })?;
+        Ok(if port == 0 { bind_port } else { port as u16 })
+    }
+
+    /// Cancels a previously requested remote TCP forward (`-R`).
+    pub async fn cancel_remote_forward(&self, bind_host: &str, bind_port: u16) -> Result<()> {
+        let handle = self.handle.lock().await;
+        handle
+            .cancel_tcpip_forward(bind_host, bind_port as u32)
+            .await
+            .map_err(|e| BtError::Ssh(format!("cancel_tcpip_forward failed: {e}")))
+    }
+
+    /// Receives the next incoming `-R` remote-forwarded TCP channel.
+    pub async fn accept_remote_forwarded(&self) -> Option<RemoteForwardedChannel> {
+        self.forwarded_rx.lock().await.recv().await
+    }
+
+    /// Tests SSH connectivity & authentication with full options & jump chain,
+    /// returning round-trip latency (ms) and remote `uname -sn`.
+    pub async fn test_connection_with_options(
         host: &SshHostInfo,
         proxy: Option<&ProxyInfo>,
+        jump_hosts: &[(SshHostInfo, Option<ProxyInfo>)],
+        opts: SshConnectOptions,
     ) -> Result<(u64, String)> {
         let start = std::time::Instant::now();
-        let client = Self::connect(host, proxy).await?;
+        let client = Self::connect_with_options(host, proxy, jump_hosts, opts).await?;
         let latency = start.elapsed().as_millis() as u64;
         let info = match client.exec("uname -sn").await {
             Ok((out, _, _)) => out.trim().to_string(),
@@ -126,17 +536,44 @@ impl SshClient {
         Ok((latency, info))
     }
 
+    /// Tests SSH connectivity & authentication, returning round-trip latency (ms) and remote `uname -sn`.
+    pub async fn test_connection(
+        host: &SshHostInfo,
+        proxy: Option<&ProxyInfo>,
+    ) -> Result<(u64, String)> {
+        Self::test_connection_with_options(host, proxy, &[], SshConnectOptions::default()).await
+    }
+
     /// Runs a single command over an SSH exec channel and returns stdout + stderr + exit code.
     pub async fn exec(&self, command: &str) -> Result<(String, String, Option<u32>)> {
-        let mut channel = self
-            .handle
-            .channel_open_session()
-            .await
-            .map_err(|e| BtError::Ssh(format!("channel_open_session failed: {e}")))?;
+        self.exec_with_stdin(command, None).await
+    }
+
+    /// Runs a command over an SSH exec channel, optionally feeding a script over stdin
+    /// (Dropbear-safe & avoids remote `ARG_MAX` limits for batched ops scripts).
+    pub async fn exec_with_stdin(
+        &self,
+        command: &str,
+        stdin_bytes: Option<&[u8]>,
+    ) -> Result<(String, String, Option<u32>)> {
+        let mut channel = {
+            let handle = self.handle.lock().await;
+            handle
+                .channel_open_session()
+                .await
+                .map_err(|e| BtError::Ssh(format!("channel_open_session failed: {e}")))?
+        };
         channel
             .exec(true, command)
             .await
             .map_err(|e| BtError::Ssh(format!("exec failed: {e}")))?;
+
+        if let Some(input) = stdin_bytes {
+            if !input.is_empty() {
+                let _ = channel.data(input).await;
+            }
+            let _ = channel.eof().await;
+        }
 
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
@@ -168,11 +605,13 @@ impl SshClient {
         event_bus: EventBus,
         registry: ExtensionRegistry,
     ) -> Result<Arc<SshShellTransport>> {
-        let mut channel = self
-            .handle
-            .channel_open_session()
-            .await
-            .map_err(|e| BtError::Ssh(format!("open shell channel failed: {e}")))?;
+        let mut channel = {
+            let handle = self.handle.lock().await;
+            handle
+                .channel_open_session()
+                .await
+                .map_err(|e| BtError::Ssh(format!("open shell channel failed: {e}")))?
+        };
 
         channel
             .request_pty(false, term_type, cols as u32, rows as u32, 0, 0, &[])
@@ -259,11 +698,13 @@ impl SshClient {
 
     /// Opens an SFTP subsystem channel over the existing SSH connection.
     pub async fn open_sftp(&self) -> Result<SftpClient> {
-        let channel = self
-            .handle
-            .channel_open_session()
-            .await
-            .map_err(|e| BtError::Sftp(format!("open sftp channel failed: {e}")))?;
+        let channel = {
+            let handle = self.handle.lock().await;
+            handle
+                .channel_open_session()
+                .await
+                .map_err(|e| BtError::Sftp(format!("open sftp channel failed: {e}")))?
+        };
         channel
             .request_subsystem(true, "sftp")
             .await
@@ -277,8 +718,8 @@ impl SshClient {
     }
 
     pub async fn disconnect(&self) -> Result<()> {
-        let _ = self
-            .handle
+        let handle = self.handle.lock().await;
+        let _ = handle
             .disconnect(Disconnect::ByApplication, "user disconnect", "en")
             .await;
         Ok(())
@@ -450,6 +891,17 @@ impl SftpClient {
             .set_metadata(remote_path, attrs)
             .await
             .map_err(|e| BtError::Sftp(format!("chown {remote_path} failed: {e}")))
+    }
+
+    /// Updates remote file modification & access time (Unix epoch seconds).
+    pub async fn set_mtime(&self, remote_path: &str, mtime_secs: u32) -> Result<()> {
+        let mut attrs = FileAttributes::empty();
+        attrs.mtime = Some(mtime_secs);
+        attrs.atime = Some(mtime_secs);
+        self.session
+            .set_metadata(remote_path, attrs)
+            .await
+            .map_err(|e| BtError::Sftp(format!("set_mtime {remote_path} failed: {e}")))
     }
 
     pub async fn touch(&self, remote_path: &str) -> Result<()> {

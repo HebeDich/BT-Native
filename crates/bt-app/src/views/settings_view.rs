@@ -6,10 +6,10 @@
 //! - Security & Cloud Sync + General (Language, Tray, Updater, Custom RDP)
 
 use bt_core::{
-    AppearanceMode, BUILT_IN_THEMES, BUILTIN_LANGUAGES, TerminalBackspaceSeq, TerminalBellStyle,
-    TerminalCursorStyle, TerminalDeleteSeq, TerminalRightClickAction, TriggerMatchMode,
-    UiDensityProfile, UiMotionProfile, default_terminal_highlight_rules, is_theme_light,
-    theme_display_name,
+    AppearanceMode, BUILT_IN_THEMES, BUILTIN_LANGUAGES, KnownHostPolicy, SshAlgorithmMode,
+    TerminalBackspaceSeq, TerminalBellStyle, TerminalCursorStyle, TerminalDeleteSeq,
+    TerminalRightClickAction, TriggerMatchMode, UiDensityProfile, UiMotionProfile,
+    WallpaperSizing, default_terminal_highlight_rules, is_theme_light, theme_display_name,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -287,6 +287,7 @@ impl MainWorkspace {
             (SettingsSubTab::HighlightTriggers, IconName::Zap, "高亮与触发器"),
             (SettingsSubTab::MiniIde, IconName::Code, "IDE (Mini)"),
             (SettingsSubTab::SecuritySync, IconName::Shield, "锁屏与云同步"),
+            (SettingsSubTab::VaultAi, IconName::KeyRound, "AI / OTP / 密钥 / 同步"),
             (SettingsSubTab::General, IconName::Settings, "常规与更新"),
         ];
 
@@ -375,6 +376,7 @@ impl MainWorkspace {
                             SettingsSubTab::SecuritySync => {
                                 self.render_security_sync_settings_page(cx).into_any_element()
                             }
+                            SettingsSubTab::VaultAi => self.render_vault_ai_settings_page(cx),
                             SettingsSubTab::General => {
                                 self.render_general_settings_page(cx).into_any_element()
                             }
@@ -491,7 +493,7 @@ impl MainWorkspace {
                 v_flex()
                     .p_3()
                     .gap_2p5()
-                    .rounded(px(6.0))
+                    .rounded(theme.radius)
                     .bg(theme.secondary)
                     .border_1()
                     .border_color(theme.border)
@@ -582,7 +584,7 @@ impl MainWorkspace {
                 v_flex()
                     .p_3()
                     .gap_2()
-                    .rounded(px(6.0))
+                    .rounded(theme.radius)
                     .bg(theme.secondary)
                     .border_1()
                     .border_color(theme.border)
@@ -665,7 +667,7 @@ impl MainWorkspace {
                 v_flex()
                     .p_3()
                     .gap_2()
-                    .rounded(px(6.0))
+                    .rounded(theme.radius)
                     .bg(theme.secondary)
                     .border_1()
                     .border_color(theme.border)
@@ -752,7 +754,7 @@ impl MainWorkspace {
                 v_flex()
                     .p_3()
                     .gap_2p5()
-                    .rounded(px(6.0))
+                    .rounded(theme.radius)
                     .bg(theme.secondary)
                     .border_1()
                     .border_color(theme.border)
@@ -836,7 +838,8 @@ impl MainWorkspace {
                                         Button::new("uif-rst")
                                             .outline()
                                             .xsmall()
-                                            .label("13px")
+                                            .label(format!("{:.0}px", s.ui_font_size))
+                                            .tooltip("当前界面文字大小，点击恢复默认 13px")
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.settings.ui_font_size = 13.0;
                                                 this.apply_appearance_settings(Some(window), cx);
@@ -852,7 +855,20 @@ impl MainWorkspace {
                                                     (this.settings.ui_font_size + 1.0).clamp(11.0, 20.0);
                                                 this.apply_appearance_settings(Some(window), cx);
                                             })),
-                                    ),
+                                    )
+                                    .when((s.ui_font_size - 13.0).abs() > 0.1, |row| {
+                                        row.child(
+                                            Button::new("uif-reset-explicit")
+                                                .ghost()
+                                                .xsmall()
+                                                .label("重置")
+                                                .tooltip("恢复默认 13px")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.settings.ui_font_size = 13.0;
+                                                    this.apply_appearance_settings(Some(window), cx);
+                                                })),
+                                        )
+                                    }),
                             ),
                     )
                     .child(
@@ -904,6 +920,176 @@ impl MainWorkspace {
                                         let _ = this.services.db.save_settings(&this.settings);
                                         cx.notify();
                                     })),
+                            ),
+                    ),
+            )
+            // Custom Wallpaper & Transparency card
+            .child(
+                v_flex()
+                    .p_3()
+                    .gap_2p5()
+                    .rounded(theme.radius)
+                    .bg(theme.secondary)
+                    .border_1()
+                    .border_color(theme.border)
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(div().text_xs().font_semibold().child("自定义背景壁纸与内容透明度"))
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .child(
+                                        Button::new("wp-pick-file")
+                                            .primary()
+                                            .xsmall()
+                                            .icon(IconName::Image)
+                                            .label("选择壁纸图片...")
+                                            .on_click(cx.listener(|_this, _, _, cx| {
+                                                let rx = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+                                                    files: true,
+                                                    directories: false,
+                                                    multiple: false,
+                                                    prompt: Some("选择背景壁纸图片 (PNG/JPG/WEBP)".into()),
+                                                });
+                                                cx.spawn(async move |this, cx| {
+                                                    let Ok(Ok(Some(paths))) = rx.await else {
+                                                        return;
+                                                    };
+                                                    let Some(p) = paths.into_iter().next() else {
+                                                        return;
+                                                    };
+                                                    let _ = this.update(cx, |ws, cx| {
+                                                        ws.settings.wallpaper_path =
+                                                            p.to_string_lossy().into_owned();
+                                                        let _ = ws.services.db.save_settings(&ws.settings);
+                                                        ws.set_status("已更新工作区背景壁纸", cx);
+                                                    });
+                                                })
+                                                .detach();
+                                            })),
+                                    )
+                                    .when(!s.wallpaper_path.is_empty(), |row| {
+                                        row.child(
+                                            Button::new("wp-clear")
+                                                .outline()
+                                                .xsmall()
+                                                .label("清除壁纸")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.settings.wallpaper_path.clear();
+                                                    let _ = this.services.db.save_settings(&this.settings);
+                                                    cx.notify();
+                                                })),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .when(!s.wallpaper_path.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .font_family(theme.mono_font_family.clone())
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .truncate()
+                                .child(format!("当前壁纸: {}", s.wallpaper_path)),
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(div().text_xs().text_color(theme.muted_foreground).child("壁纸填充方式"))
+                            .child(h_flex().gap_1().children(
+                                [
+                                    WallpaperSizing::Cover,
+                                    WallpaperSizing::Contain,
+                                    WallpaperSizing::Stretch,
+                                    WallpaperSizing::Tile,
+                                ]
+                                .into_iter()
+                                .map(|sz| {
+                                    let active = s.wallpaper_sizing == sz;
+                                    Button::new(format!("wps-{:?}", sz))
+                                        .xsmall()
+                                        .when(active, |b| b.primary())
+                                        .when(!active, |b| b.outline())
+                                        .label(sz.label())
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.settings.wallpaper_sizing = sz;
+                                            let _ = this.services.db.save_settings(&this.settings);
+                                            cx.notify();
+                                        }))
+                                }),
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(format!(
+                                        "壁纸可见度 {:.0}% · 内容遮罩不透明度 {:.0}%",
+                                        s.wallpaper_opacity * 100.0,
+                                        s.wallpaper_content_opacity * 100.0
+                                    )),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .child(
+                                        Button::new("wp-op-dec")
+                                            .outline()
+                                            .xsmall()
+                                            .label("壁纸-")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.settings.wallpaper_opacity =
+                                                    (this.settings.wallpaper_opacity - 0.05).clamp(0.05, 1.0);
+                                                let _ = this.services.db.save_settings(&this.settings);
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("wp-op-inc")
+                                            .outline()
+                                            .xsmall()
+                                            .label("壁纸+")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.settings.wallpaper_opacity =
+                                                    (this.settings.wallpaper_opacity + 0.05).clamp(0.05, 1.0);
+                                                let _ = this.services.db.save_settings(&this.settings);
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("ct-op-dec")
+                                            .outline()
+                                            .xsmall()
+                                            .label("遮罩-")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.settings.wallpaper_content_opacity =
+                                                    (this.settings.wallpaper_content_opacity - 0.05)
+                                                        .clamp(0.50, 1.0);
+                                                let _ = this.services.db.save_settings(&this.settings);
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("ct-op-inc")
+                                            .outline()
+                                            .xsmall()
+                                            .label("遮罩+")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.settings.wallpaper_content_opacity =
+                                                    (this.settings.wallpaper_content_opacity + 0.05)
+                                                        .clamp(0.50, 1.0);
+                                                let _ = this.services.db.save_settings(&this.settings);
+                                                cx.notify();
+                                            })),
+                                    ),
                             ),
                     ),
             )
@@ -963,7 +1149,7 @@ impl MainWorkspace {
                 v_flex()
                     .p_3()
                     .gap_2p5()
-                    .rounded(px(6.0))
+                    .rounded(theme.radius)
                     .bg(theme.secondary)
                     .border_1()
                     .border_color(theme.border)
@@ -1109,7 +1295,7 @@ impl MainWorkspace {
                 v_flex()
                     .p_3()
                     .gap_2p5()
-                    .rounded(px(6.0))
+                    .rounded(theme.radius)
                     .bg(theme.secondary)
                     .border_1()
                     .border_color(theme.border)
@@ -1254,7 +1440,7 @@ impl MainWorkspace {
                 v_flex()
                     .p_3()
                     .gap_2p5()
-                    .rounded(px(6.0))
+                    .rounded(theme.radius)
                     .bg(theme.secondary)
                     .border_1()
                     .border_color(theme.border)
@@ -1432,6 +1618,201 @@ impl MainWorkspace {
                         cx,
                     )),
             )
+            // Advanced Terminal UX, Performance, SSH Compatibility & Known-Host Policy
+            .child(
+                v_flex()
+                    .p_3()
+                    .gap_2p5()
+                    .rounded(theme.radius)
+                    .bg(theme.secondary)
+                    .border_1()
+                    .border_color(theme.border)
+                    .child(div().text_xs().font_semibold().child("终端侧槽、智能交互、性能与 SSH 协议兼容"))
+                    .child(toggle_row(
+                        "t-gutter-ln",
+                        "左侧行号侧槽",
+                        "在每行终端输出左侧显示实时行号",
+                        s.terminal_show_gutter_line_numbers,
+                        Box::new(|this, cx| {
+                            this.settings.terminal_show_gutter_line_numbers =
+                                !this.settings.terminal_show_gutter_line_numbers;
+                            this.apply_terminal_settings_to_all_views(cx);
+                            let _ = this.services.db.save_settings(&this.settings);
+                            cx.notify();
+                        }),
+                        cx,
+                    ))
+                    .child(toggle_row(
+                        "t-gutter-ts",
+                        "左侧时间戳侧槽 (HH:MM:SS)",
+                        "记录并显示每行输出到达的精确时间戳，便于定位故障时间点",
+                        s.terminal_show_gutter_timestamps,
+                        Box::new(|this, cx| {
+                            this.settings.terminal_show_gutter_timestamps =
+                                !this.settings.terminal_show_gutter_timestamps;
+                            this.apply_terminal_settings_to_all_views(cx);
+                            let _ = this.services.db.save_settings(&this.settings);
+                            cx.notify();
+                        }),
+                        cx,
+                    ))
+                    .child(toggle_row(
+                        "t-act-links",
+                        "智能动作链接 (IPv4 / host:port / 归档文件)",
+                        "识别终端中的 URL、IP、端口及 .tar.gz/.zip 归档，点击快速复制或生成解压命令",
+                        s.terminal_action_links,
+                        Box::new(|this, cx| {
+                            this.settings.terminal_action_links = !this.settings.terminal_action_links;
+                            this.apply_terminal_settings_to_all_views(cx);
+                            let _ = this.services.db.save_settings(&this.settings);
+                            cx.notify();
+                        }),
+                        cx,
+                    ))
+                    .child(toggle_row(
+                        "t-ac-hist",
+                        "命令栏历史模糊补全建议",
+                        "输入时在底部命令栏上方显示高频历史命令提示（进入 vim/top 等全屏 TUI 自动退避）",
+                        s.terminal_autocomplete,
+                        Box::new(|this, cx| {
+                            this.settings.terminal_autocomplete = !this.settings.terminal_autocomplete;
+                            let _ = this.services.db.save_settings(&this.settings);
+                            cx.notify();
+                        }),
+                        cx,
+                    ))
+                    .child(toggle_row(
+                        "t-sync-2026",
+                        "DEC 2026 同步输出抗撕裂缓冲",
+                        "支持现代 TUI 应用的 ?2026h/?2026l 帧同步序列，消除滚动闪烁",
+                        s.terminal_sync_output,
+                        Box::new(|this, cx| {
+                            this.settings.terminal_sync_output = !this.settings.terminal_sync_output;
+                            this.apply_terminal_settings_to_all_views(cx);
+                            let _ = this.services.db.save_settings(&this.settings);
+                            cx.notify();
+                        }),
+                        cx,
+                    ))
+                    .child(toggle_row(
+                        "t-burst-guard",
+                        "大输出突发合并防卡顿保护",
+                        "单帧遭遇海量日志刷屏时自动节流合并重绘并降低后台标签页刷新频率",
+                        s.terminal_large_output_guard,
+                        Box::new(|this, cx| {
+                            this.settings.terminal_large_output_guard =
+                                !this.settings.terminal_large_output_guard;
+                            this.apply_terminal_settings_to_all_views(cx);
+                            let _ = this.services.db.save_settings(&this.settings);
+                            cx.notify();
+                        }),
+                        cx,
+                    ))
+                    .child(toggle_row(
+                        "t-sftp-follow",
+                        "SFTP 自动跟随终端工作目录 (OSC 7)",
+                        "在 SSH 终端执行 cd 切换路径时自动同步右侧 SFTP 文件列表",
+                        s.sftp_follow_cwd,
+                        Box::new(|this, cx| {
+                            this.settings.sftp_follow_cwd = !this.settings.sftp_follow_cwd;
+                            let _ = this.services.db.save_settings(&this.settings);
+                            cx.notify();
+                        }),
+                        cx,
+                    ))
+                    .child(toggle_row(
+                        "t-sftp-mtime",
+                        "SFTP 传输保留文件修改时间 (mtime)",
+                        "上传/下载文件与目录后同步保留原始文件修改时间戳",
+                        s.sftp_preserve_timestamps,
+                        Box::new(|this, cx| {
+                            this.settings.sftp_preserve_timestamps =
+                                !this.settings.sftp_preserve_timestamps;
+                            let _ = this.services.db.save_settings(&this.settings);
+                            cx.notify();
+                        }),
+                        cx,
+                    ))
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(format!("SFTP 传输队列并发数 ({})", s.sftp_concurrency)),
+                            )
+                            .child(h_flex().gap_1().children([1usize, 2, 3, 5].into_iter().map(|n| {
+                                let active = s.sftp_concurrency == n;
+                                Button::new(format!("sftp-conc-{n}"))
+                                    .xsmall()
+                                    .when(active, |b| b.primary())
+                                    .when(!active, |b| b.outline())
+                                    .label(format!("{n} 并发"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.settings.sftp_concurrency = n;
+                                        this.transfers.queue.set_concurrency(n);
+                                        let _ = this.services.db.save_settings(&this.settings);
+                                        cx.notify();
+                                    }))
+                            }))),
+                    )
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(div().text_xs().text_color(theme.muted_foreground).child("SSH 加密算法兼容模式"))
+                            .child(h_flex().gap_1().children(
+                                [
+                                    SshAlgorithmMode::Standard,
+                                    SshAlgorithmMode::Compatible,
+                                    SshAlgorithmMode::Legacy,
+                                ]
+                                .into_iter()
+                                .map(|mode| {
+                                    let active = s.ssh_algorithm_mode == mode;
+                                    Button::new(format!("ssh-alg-{:?}", mode))
+                                        .xsmall()
+                                        .when(active, |b| b.primary())
+                                        .when(!active, |b| b.outline())
+                                        .label(mode.label())
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.settings.ssh_algorithm_mode = mode;
+                                            let _ = this.services.db.save_settings(&this.settings);
+                                            cx.notify();
+                                        }))
+                                }),
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(div().text_xs().text_color(theme.muted_foreground).child("SSH 主机指纹 (known_hosts) 策略"))
+                            .child(h_flex().gap_1().children(
+                                [
+                                    KnownHostPolicy::TrustOnFirstUse,
+                                    KnownHostPolicy::Strict,
+                                    KnownHostPolicy::AcceptAll,
+                                ]
+                                .into_iter()
+                                .map(|pol| {
+                                    let active = s.known_host_policy == pol;
+                                    Button::new(format!("ssh-khp-{:?}", pol))
+                                        .xsmall()
+                                        .when(active, |b| b.primary())
+                                        .when(!active, |b| b.outline())
+                                        .label(pol.label())
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.settings.known_host_policy = pol;
+                                            let _ = this.services.db.save_settings(&this.settings);
+                                            cx.notify();
+                                        }))
+                                }),
+                            )),
+                    ),
+            )
     }
 
     // -------------------------------------------------------------------------
@@ -1462,7 +1843,7 @@ impl MainWorkspace {
                 v_flex()
                     .p_3()
                     .gap_2()
-                    .rounded(px(6.0))
+                    .rounded(theme.radius)
                     .bg(theme.secondary)
                     .border_1()
                     .border_color(theme.border)
@@ -1602,7 +1983,7 @@ impl MainWorkspace {
                 v_flex()
                     .p_3()
                     .gap_2()
-                    .rounded(px(6.0))
+                    .rounded(theme.radius)
                     .bg(theme.secondary)
                     .border_1()
                     .border_color(theme.border)
@@ -1789,7 +2170,7 @@ impl MainWorkspace {
                 v_flex()
                     .p_3()
                     .gap_2p5()
-                    .rounded(px(6.0))
+                    .rounded(theme.radius)
                     .bg(theme.secondary)
                     .border_1()
                     .border_color(theme.border)
@@ -1923,7 +2304,7 @@ impl MainWorkspace {
                 v_flex()
                     .p_3()
                     .gap_2()
-                    .rounded(px(6.0))
+                    .rounded(theme.radius)
                     .bg(theme.secondary)
                     .border_1()
                     .border_color(theme.border)
@@ -2002,7 +2383,7 @@ impl MainWorkspace {
                 v_flex()
                     .p_3()
                     .gap_2()
-                    .rounded(px(6.0))
+                    .rounded(theme.radius)
                     .bg(theme.secondary)
                     .border_1()
                     .border_color(theme.border)
@@ -2075,7 +2456,7 @@ impl MainWorkspace {
                 v_flex()
                     .p_3()
                     .gap_2()
-                    .rounded(px(6.0))
+                    .rounded(theme.radius)
                     .bg(theme.secondary)
                     .border_1()
                     .border_color(theme.border)
@@ -2110,7 +2491,7 @@ impl MainWorkspace {
                 v_flex()
                     .p_3()
                     .gap_2()
-                    .rounded(px(6.0))
+                    .rounded(theme.radius)
                     .bg(theme.secondary)
                     .border_1()
                     .border_color(theme.border)
@@ -2208,8 +2589,173 @@ impl MainWorkspace {
             .child(
                 v_flex()
                     .p_3()
+                    .gap_2p5()
+                    .rounded(theme.radius)
+                    .bg(theme.secondary)
+                    .border_1()
+                    .border_color(theme.border)
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_semibold()
+                            .text_color(theme.foreground)
+                            .child("运维安全防护、自动锁屏、开机自启与诊断包"),
+                    )
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                v_flex()
+                                    .child(div().text_xs().font_medium().child("高危命令本地风险拦截"))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child("对终端、批量脚本及 AI 生成的高危/致命命令 (rm -rf / mkfs / DROP 等) 弹出二次确认"),
+                                    ),
+                            )
+                            .child(
+                                Button::new("gen-danger-guard")
+                                    .xsmall()
+                                    .when(s.danger_command_guard, |b| b.primary())
+                                    .when(!s.danger_command_guard, |b| b.outline())
+                                    .label(if s.danger_command_guard { "已开启" } else { "已关闭" })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings.danger_command_guard =
+                                            !this.settings.danger_command_guard;
+                                        let _ = this.services.db.save_settings(&this.settings);
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                v_flex()
+                                    .child(div().text_xs().font_medium().child("关闭全部标签页前二次确认"))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child("防止误点「关全部」意外断开正在执行的生产会话"),
+                                    ),
+                            )
+                            .child(
+                                Button::new("gen-confirm-close")
+                                    .xsmall()
+                                    .when(s.confirm_close_all_tabs, |b| b.primary())
+                                    .when(!s.confirm_close_all_tabs, |b| b.outline())
+                                    .label(if s.confirm_close_all_tabs { "已开启" } else { "已关闭" })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings.confirm_close_all_tabs =
+                                            !this.settings.confirm_close_all_tabs;
+                                        let _ = this.services.db.save_settings(&this.settings);
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("空闲自动锁屏超时 (需已设置锁屏管理密码)"),
+                            )
+                            .child(h_flex().gap_1().children(
+                                [(0u32, "关闭"), (5, "5 分钟"), (15, "15 分钟"), (30, "30 分钟"), (60, "60 分钟")]
+                                    .into_iter()
+                                    .map(|(mins, lbl)| {
+                                        let active = s.idle_lock_minutes == mins;
+                                        Button::new(format!("gen-idle-{mins}"))
+                                            .xsmall()
+                                            .when(active, |b| b.primary())
+                                            .when(!active, |b| b.outline())
+                                            .label(lbl)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.settings.idle_lock_minutes = mins;
+                                                let _ = this.services.db.save_settings(&this.settings);
+                                                cx.notify();
+                                            }))
+                                    }),
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                v_flex()
+                                    .child(div().text_xs().font_medium().child("Windows 开机自动启动"))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child("写入 HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run"),
+                                    ),
+                            )
+                            .child(
+                                Button::new("gen-launch-login")
+                                    .xsmall()
+                                    .when(s.launch_at_login, |b| b.primary())
+                                    .when(!s.launch_at_login, |b| b.outline())
+                                    .label(if s.launch_at_login { "已启用" } else { "未启用" })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let target = !this.settings.launch_at_login;
+                                        match crate::features::set_windows_launch_at_login(target) {
+                                            Ok(_) => {
+                                                this.settings.launch_at_login = target;
+                                                let _ = this.services.db.save_settings(&this.settings);
+                                                this.set_status(
+                                                    if target {
+                                                        "已开启 Windows 开机自动启动"
+                                                    } else {
+                                                        "已关闭 Windows 开机自动启动"
+                                                    },
+                                                    cx,
+                                                );
+                                            }
+                                            Err(e) => this.set_status(format!("设置开机自启失败: {e}"), cx),
+                                        }
+                                    })),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                v_flex()
+                                    .child(div().text_xs().font_medium().child("导出脱敏诊断包 (.json.gz)"))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child("打包系统环境、设置摘要与脱敏统计（自动剔除全部密码、密钥与 Token）"),
+                                    ),
+                            )
+                            .child(
+                                Button::new("gen-export-diag")
+                                    .outline()
+                                    .xsmall()
+                                    .icon(IconName::Download)
+                                    .label("导出诊断包...")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.export_diagnostics_dialog(cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .p_3()
                     .gap_1()
-                    .rounded(px(6.0))
+                    .rounded(theme.radius)
                     .bg(theme.secondary)
                     .border_1()
                     .border_color(theme.border)

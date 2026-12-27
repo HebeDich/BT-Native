@@ -5,20 +5,36 @@
 //! - Flat-at-rest (`Z = 0` shadow disabled on in-plane controls)
 //! - Calibrated border radius, UI font family/size, and monospace font family/size
 
+use std::time::Duration;
+
 use bt_core::theme::mix;
-use bt_core::{AppSettings, OxideThemeTokens, OxideUiColors};
+use bt_core::{AppSettings, OxideThemeTokens, OxideUiColors, UiMotionProfile};
 use gpui_kit::component::theme::{Theme, ThemeMode};
-use gpui_kit::{App, Hsla, Window, px, rgb};
+use gpui_kit::{App, Hsla, Window, px, rems, rgb};
 
 fn hex_hsla(color: u32) -> Hsla {
     rgb(color).into()
 }
 
+/// Computes GPUI root `rem_size` from OxideTerm's `ui_font_size` (13px baseline -> 16px rem).
+/// GPUI's `.text_xs()`, `.text_sm()`, `.text_base()`, `.text_lg()` and spacing utilities all scale
+/// directly from `window.rem_size()`, so updating it makes `A-` / `A+` resize the entire UI immediately.
+pub fn compute_window_rem_px(settings: &AppSettings) -> f32 {
+    let base = settings.ui_font_size.clamp(11.0, 20.0);
+    let density_delta = match settings.ui_density {
+        bt_core::UiDensityProfile::Compact => -0.5,
+        bt_core::UiDensityProfile::Comfortable => 0.0,
+        bt_core::UiDensityProfile::Spacious => 0.5,
+    };
+    (((base / 13.0) * 16.0) + density_delta).clamp(12.5, 25.0)
+}
+
 /// Applies OxideTerm's resolved `OxideThemeTokens` to the global `gpui-kit` `Theme`,
-/// refreshing every open window immediately.
+/// updates the window's root `rem_size` so `A-` / `A+` UI font scaling takes effect immediately,
+/// and refreshes every open window.
 pub fn apply_oxide_theme_to_gpui(
     settings: &AppSettings,
-    window: Option<&mut Window>,
+    mut window: Option<&mut Window>,
     cx: &mut App,
 ) -> OxideThemeTokens {
     let tokens = settings.resolve_theme_tokens();
@@ -29,23 +45,28 @@ pub fn apply_oxide_theme_to_gpui(
     };
 
     // First switch base mode (so default syntax highlight theme & dark/light flags align)
-    Theme::change(mode, window, cx);
+    Theme::change(mode, window.as_deref_mut(), cx);
 
     // Then project all OxideTerm semantic tokens onto gpui-kit ThemeColor + typography + radii
     let ui = tokens.ui;
     let ui_font = settings.ui_font_family.trim().to_string();
     let mono_font = settings.terminal_font_family.trim().to_string();
-    let ui_font_size = tokens.ui_font_size;
+    let rem_px = compute_window_rem_px(settings);
     let mono_font_size = settings.terminal_font_size.clamp(10.0, 28.0);
     let radius = tokens.border_radius.clamp(0.0, 16.0);
+    let motion_profile = settings.animation_speed;
 
     Theme::update(cx, |theme| {
         apply_ui_colors_to_theme(theme, ui);
         theme.radius = px(radius);
         theme.radius_lg = px((radius + 2.0).min(18.0));
         theme.shadow = false; // OxideTerm Flat-At-Rest rule (Z = 0)
-        theme.font_size = px(ui_font_size);
+        // gpui-component's RootPlugin::prepare calls `window.set_rem_size(cx.theme().font_size)` every frame!
+        // Setting `theme.font_size = px(rem_px)` keeps Root, tooltips, dialogs, buttons, inputs,
+        // and all `.text_xs()/.text_sm()/.text_base()` labels 100% aligned with A- / A+.
+        theme.font_size = px(rem_px);
         theme.mono_font_size = px(mono_font_size);
+        apply_motion_profile(&mut theme.motion, motion_profile);
         if !ui_font.is_empty() {
             theme.font_family = ui_font.into();
         }
@@ -54,7 +75,56 @@ pub fn apply_oxide_theme_to_gpui(
         }
     });
 
+    // Apply GPUI root rem_size immediately and refresh open windows
+    if let Some(w) = window {
+        w.set_rem_size(px(rem_px));
+        w.refresh();
+    } else {
+        for handle in cx.windows() {
+            let _ = handle.update(cx, |_, w, _| {
+                w.set_rem_size(px(rem_px));
+                w.refresh();
+            });
+        }
+    }
+
     tokens
+}
+
+pub fn apply_motion_profile(
+    motion: &mut gpui_kit::component::theme::MotionTokens,
+    profile: UiMotionProfile,
+) {
+    match profile {
+        UiMotionProfile::Off => {
+            motion.duration_fast = Duration::ZERO;
+            motion.duration_normal = Duration::ZERO;
+            motion.duration_slow = Duration::ZERO;
+            motion.distance_short = rems(0.0);
+            motion.distance_medium = rems(0.0);
+        }
+        UiMotionProfile::Reduced => {
+            motion.duration_fast = Duration::from_millis(60);
+            motion.duration_normal = Duration::from_millis(90);
+            motion.duration_slow = Duration::from_millis(140);
+            motion.distance_short = rems(0.125);
+            motion.distance_medium = rems(0.25);
+        }
+        UiMotionProfile::Normal => {
+            motion.duration_fast = Duration::from_millis(120);
+            motion.duration_normal = Duration::from_millis(180);
+            motion.duration_slow = Duration::from_millis(280);
+            motion.distance_short = rems(0.25);
+            motion.distance_medium = rems(0.5);
+        }
+        UiMotionProfile::Fast => {
+            motion.duration_fast = Duration::from_millis(70);
+            motion.duration_normal = Duration::from_millis(110);
+            motion.duration_slow = Duration::from_millis(170);
+            motion.distance_short = rems(0.25);
+            motion.distance_medium = rems(0.5);
+        }
+    }
 }
 
 fn apply_ui_colors_to_theme(theme: &mut Theme, ui: OxideUiColors) {
@@ -211,4 +281,40 @@ fn apply_ui_colors_to_theme(theme: &mut Theme, ui: OxideUiColors) {
     c.button_info_hover = info.opacity(0.88);
     c.button_info_active = info.opacity(0.76);
     c.button_info_foreground = accent_text;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ui_font_size_controls_window_rem_size_monotonically() {
+        let mut s = AppSettings::default();
+        s.ui_density = bt_core::UiDensityProfile::Comfortable;
+        s.ui_font_size = 13.0;
+        let rem_default = compute_window_rem_px(&s);
+        assert!((rem_default - 16.0).abs() < 0.01);
+
+        s.ui_font_size = 12.0;
+        let rem_smaller = compute_window_rem_px(&s);
+        assert!(rem_smaller < rem_default);
+
+        s.ui_font_size = 16.0;
+        let rem_larger = compute_window_rem_px(&s);
+        assert!(rem_larger > rem_default);
+
+        s.ui_density = bt_core::UiDensityProfile::Compact;
+        assert!(compute_window_rem_px(&s) < rem_larger);
+    }
+
+    #[test]
+    fn motion_profile_updates_theme_durations() {
+        let mut m = gpui_kit::component::theme::MotionTokens::default();
+        apply_motion_profile(&mut m, UiMotionProfile::Off);
+        assert_eq!(m.duration_normal, Duration::ZERO);
+        apply_motion_profile(&mut m, UiMotionProfile::Fast);
+        assert!(m.duration_normal > Duration::ZERO && m.duration_normal < Duration::from_millis(180));
+        apply_motion_profile(&mut m, UiMotionProfile::Normal);
+        assert_eq!(m.duration_normal, Duration::from_millis(180));
+    }
 }

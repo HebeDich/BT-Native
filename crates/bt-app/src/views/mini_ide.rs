@@ -141,6 +141,8 @@ impl MainWorkspace {
         let services = self.services.clone();
         let show_hidden = self.settings.ide_show_hidden_files;
         let requested_root = root_initial;
+        let jump_chain = self.resolve_jump_chain_for(host.ssh_id);
+        let connect_opts = self.build_ssh_connect_options(&host);
         let _ = window;
 
         cx.spawn(async move |this, cx| {
@@ -151,8 +153,15 @@ impl MainWorkspace {
                         Some(pair) => pair,
                         None => {
                             let proxy = services.db.get_proxy(host.proxy_id).ok().flatten();
-                            let client =
-                                Arc::new(SshClient::connect(&host, proxy.as_ref()).await?);
+                            let client = Arc::new(
+                                SshClient::connect_with_options(
+                                    &host,
+                                    proxy.as_ref(),
+                                    &jump_chain,
+                                    connect_opts,
+                                )
+                                .await?,
+                            );
                             let sftp = client.open_sftp().await?;
                             (client, sftp)
                         }

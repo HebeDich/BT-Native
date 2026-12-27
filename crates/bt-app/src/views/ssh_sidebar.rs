@@ -85,6 +85,30 @@ impl MainWorkspace {
                                     })),
                             )
                             .child(
+                                Button::new("ssh-local-shell-btn")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Terminal)
+                                    .tooltip("打开本机终端 (PowerShell / CMD / Shell)")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_local_shell_tab(
+                                            bt_core::default_local_shell(),
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                Button::new("ssh-ext-imp-btn")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::FolderPlus)
+                                    .tooltip("从其他客户端导入会话 (~/.ssh/config / Xshell / MobaXterm / WindTerm / FinalShell / SecureCRT)")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.import_external_sessions_dialog(cx);
+                                    })),
+                            )
+                            .child(
                                 Button::new("ssh-imp-btn")
                                     .ghost()
                                     .xsmall()

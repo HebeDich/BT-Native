@@ -1,7 +1,9 @@
 //! Automatically stages `WebView2Loader.dll` next to `bt-app.exe` on Windows GNU builds
 //! where `webview2-com-sys` dynamically links `WebView2Loader.dll`.
 
-use std::path::{Path, PathBuf};
+#[cfg(feature = "webview")]
+use std::path::Path;
+use std::path::PathBuf;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");

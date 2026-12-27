@@ -25,7 +25,7 @@ jobs:
       - name: Run workspace tests
         run: cargo test --workspace
 
-      - name: Check all targets
+      - name: Check Windows release build (dry check)
         run: cargo check --workspace --all-targets
 
       - name: Build without embedded webview

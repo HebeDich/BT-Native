@@ -8,11 +8,16 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Override package version (e.g. 0.1.3; leave empty to use Cargo.toml)"
+        description: "Override package version (e.g. 0.1.5; leave empty to use Cargo.toml)"
         required: false
         default: ""
       publish_release:
         description: "Publish a GitHub Release with the built packages"
+        type: boolean
+        required: false
+        default: false
+      prerelease:
+        description: "Mark GitHub Release as a prerelease"
         type: boolean
         required: false
         default: false
@@ -28,12 +33,63 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  build-windows:
-    name: Build Windows x64 Client (Setup & Portable)
-    runs-on: windows-latest
+  prepare:
+    name: Resolve Client Version
+    runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.resolve_version.outputs.version }}
       tag: ${{ steps.resolve_version.outputs.tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve client version
+        id: resolve_version
+        shell: bash
+        env:
+          GITHUB_FULL_REF: ${{ github.ref }}
+          GITHUB_SHORT_REF: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          ver=$(awk '
+            /^\[workspace\.package\]/ { in_ws = 1; next }
+            /^\[/ && in_ws { exit }
+            in_ws && /^version[[:space:]]*=/ {
+              gsub(/^[^"]*"|".*$/, "", $0)
+              print $0
+              exit
+            }
+          ' Cargo.toml)
+          if [[ ! "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Failed to read [workspace.package].version from Cargo.toml (got: '$ver')" >&2
+            exit 1
+          fi
+
+          if [[ "$GITHUB_FULL_REF" == refs/tags/v* ]]; then
+            tag_ver="${GITHUB_SHORT_REF#v}"
+            if [[ ! "$tag_ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "Invalid tag version '$GITHUB_SHORT_REF'. Expected vX.Y.Z." >&2
+              exit 1
+            fi
+            ver="$tag_ver"
+          elif [[ -n "${INPUT_VERSION// }" ]]; then
+            clean="${INPUT_VERSION#v}"
+            if [[ ! "$clean" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "Invalid input version '$INPUT_VERSION'. Expected X.Y.Z." >&2
+              exit 1
+            fi
+            ver="$clean"
+          fi
+
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          echo "tag=v$ver" >> "$GITHUB_OUTPUT"
+          echo "Resolved BT-Native client version: $ver (tag: v$ver)"
+
+  build-windows:
+    name: Build Windows x64 Client (Setup & Portable)
+    needs: [prepare]
+    runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -46,54 +102,20 @@ jobs:
 
       - name: Restore Cargo cache
         uses: Swatinem/rust-cache@v2
-
-      - name: Resolve client version
-        id: resolve_version
-        shell: pwsh
-        env:
-          GITHUB_FULL_REF: ${{ github.ref }}
-          GITHUB_SHORT_REF: ${{ github.ref_name }}
-          INPUT_VERSION: ${{ inputs.version }}
-        run: |
-          $raw = [System.IO.File]::ReadAllText("Cargo.toml", [System.Text.Encoding]::UTF8)
-          $m = [regex]::Match($raw, '(?ms)\[workspace\.package\][^\[]*?^version\s*=\s*"(\d+\.\d+\.\d+)"')
-          if (-not $m.Success) {
-            throw "Failed to read [workspace.package].version from Cargo.toml"
-          }
-          $ver = $m.Groups[1].Value
-          $refName = "$env:GITHUB_SHORT_REF"
-          $fullRef = "$env:GITHUB_FULL_REF"
-          $inputVer = "$env:INPUT_VERSION".Trim()
-
-          if ($fullRef.StartsWith("refs/tags/v")) {
-            $tagVer = $refName.TrimStart('v')
-            if ($tagVer -notmatch '^\d+\.\d+\.\d+$') {
-              throw "Invalid tag version '$refName'. Expected vX.Y.Z."
-            }
-            $ver = $tagVer
-          } elseif (-not [string]::IsNullOrWhiteSpace($inputVer)) {
-            $clean = $inputVer.TrimStart('v')
-            if ($clean -notmatch '^\d+\.\d+\.\d+$') {
-              throw "Invalid input version '$inputVer'. Expected X.Y.Z."
-            }
-            $ver = $clean
-          }
-
-          "version=$ver" >> $env:GITHUB_OUTPUT
-          "tag=v$ver" >> $env:GITHUB_OUTPUT
-          Write-Host "Resolved BT-Native client version: $ver (tag: v$ver)"
+        with:
+          key: windows-release
 
       - name: Run workspace unit tests
         run: cargo test --workspace
 
       - name: Build Release Setup Installer & Portable ZIP
         shell: powershell
-        run: .\scripts\build-installer.ps1 -Toolchain "" -Version "${{ steps.resolve_version.outputs.version }}" -Bump none
+        run: .\scripts\build-installer.ps1 -Toolchain "" -Version "${{ needs.prepare.outputs.version }}" -Bump none
 
       - name: Verify generated release assets
         shell: pwsh
         run: |
-          $ver = "${{ steps.resolve_version.outputs.version }}"
+          $ver = "${{ needs.prepare.outputs.version }}"
           $files = @(
             "dist/BT-Native-Setup-v$ver-x64.exe",
             "dist/BT-Native-Portable-v$ver-x64.zip",
@@ -111,33 +133,161 @@ jobs:
       - name: Upload Windows x64 build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: BT-Native-Windows-x64-v${{ steps.resolve_version.outputs.version }}
+          name: BT-Native-Windows-x64-v${{ needs.prepare.outputs.version }}
           path: |
-            dist/BT-Native-Setup-v${{ steps.resolve_version.outputs.version }}-x64.exe
-            dist/BT-Native-Portable-v${{ steps.resolve_version.outputs.version }}-x64.zip
-            dist/SHA256SUMS.txt
+            dist/BT-Native-Setup-v${{ needs.prepare.outputs.version }}-x64.exe
+            dist/BT-Native-Portable-v${{ needs.prepare.outputs.version }}-x64.zip
+          retention-days: 30
+          if-no-files-found: error
+
+  build-macos:
+    name: Build macOS Client (${{ matrix.arch_label }})
+    needs: [prepare]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-14
+            target: aarch64-apple-darwin
+            arch_label: arm64
+          - runner: macos-13
+            target: x86_64-apple-darwin
+            arch_label: x64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-${{ matrix.arch_label }}-release
+
+      - name: Build release binary
+        run: cargo build --release -p bt-app --target ${{ matrix.target }}
+
+      - name: Package macOS tar.gz
+        shell: bash
+        env:
+          VER: ${{ needs.prepare.outputs.version }}
+          TARGET: ${{ matrix.target }}
+          ARCH: ${{ matrix.arch_label }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/stage-macos/BT-Native
+          cp "target/${TARGET}/release/bt-app" dist/stage-macos/BT-Native/BT-Native
+          chmod +x dist/stage-macos/BT-Native/BT-Native
+          cp LICENSE README.md README.zh-CN.md dist/stage-macos/BT-Native/
+          tar -czf "dist/BT-Native-macOS-v${VER}-${ARCH}.tar.gz" -C dist/stage-macos BT-Native
+          ls -lh "dist/BT-Native-macOS-v${VER}-${ARCH}.tar.gz"
+
+      - name: Upload macOS build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BT-Native-macOS-${{ matrix.arch_label }}-v${{ needs.prepare.outputs.version }}
+          path: dist/BT-Native-macOS-v${{ needs.prepare.outputs.version }}-${{ matrix.arch_label }}.tar.gz
+          retention-days: 30
+          if-no-files-found: error
+
+  build-linux:
+    name: Build Linux x64 Client
+    needs: [prepare]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux GUI & WebKitGTK system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libx11-dev \
+            libxcb1-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libfontconfig1-dev \
+            libvulkan-dev \
+            libgtk-3-dev \
+            libwebkit2gtk-4.1-dev \
+            libsoup-3.0-dev \
+            libjavascriptcoregtk-4.1-dev
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-x64-release
+
+      - name: Run headless tests (bt-core & bt-proxy)
+        run: cargo test -p bt-core -p bt-proxy
+
+      - name: Build release binary
+        run: cargo build --release -p bt-app
+
+      - name: Package Linux tar.gz
+        shell: bash
+        env:
+          VER: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/stage-linux/BT-Native
+          cp target/release/bt-app dist/stage-linux/BT-Native/BT-Native
+          chmod +x dist/stage-linux/BT-Native/BT-Native
+          cp LICENSE README.md README.zh-CN.md dist/stage-linux/BT-Native/
+          tar -czf "dist/BT-Native-Linux-v${VER}-x64.tar.gz" -C dist/stage-linux BT-Native
+          ls -lh "dist/BT-Native-Linux-v${VER}-x64.tar.gz"
+
+      - name: Upload Linux x64 build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BT-Native-Linux-x64-v${{ needs.prepare.outputs.version }}
+          path: dist/BT-Native-Linux-v${{ needs.prepare.outputs.version }}-x64.tar.gz
           retention-days: 30
           if-no-files-found: error
 
   publish-release:
-    name: Publish GitHub Release
-    needs: [build-windows]
-    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true)
+    name: Collect Checksums & Publish GitHub Release
+    needs: [prepare, build-windows, build-macos, build-linux]
+    if: always() && needs.build-windows.result == 'success'
     runs-on: ubuntu-latest
     steps:
-      - name: Download built artifacts
+      - name: Download all built client artifacts
         uses: actions/download-artifact@v4
         with:
-          name: BT-Native-Windows-x64-v${{ needs.build-windows.outputs.version }}
           path: release-assets
+          merge-multiple: true
+
+      - name: Generate unified SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          rm -f SHA256SUMS.txt
+          ls -lh
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload unified client release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BT-Native-Client-Bundle-v${{ needs.prepare.outputs.version }}
+          path: release-assets/*
+          retention-days: 30
 
       - name: Create or update GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true)
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ needs.build-windows.outputs.tag }}
-          name: BT-Native ${{ needs.build-windows.outputs.tag }}
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: BT-Native ${{ needs.prepare.outputs.tag }}
+          prerelease: ${{ inputs.prerelease == true }}
           generate_release_notes: true
-          files: |
-            release-assets/BT-Native-Setup-v${{ needs.build-windows.outputs.version }}-x64.exe
-            release-assets/BT-Native-Portable-v${{ needs.build-windows.outputs.version }}-x64.zip
-            release-assets/SHA256SUMS.txt
+          files: release-assets/*

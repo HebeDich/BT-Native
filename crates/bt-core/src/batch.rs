@@ -49,14 +49,43 @@ pub async fn run_command_on_hosts(
     command: &str,
     hosts: Vec<SshHostInfo>,
 ) -> Vec<HostExecOutput> {
+    let settings = db.load_settings().unwrap_or_default();
+    let jump_map: std::collections::HashMap<i64, Vec<i64>> = db.load_json_meta("ssh_jump_hosts");
+    let known_hosts: Vec<crate::ssh::KnownHostRecord> = db.load_json_meta("known_hosts");
+    let all_hosts = db.list_ssh_hosts(None, None).unwrap_or_default();
+
     let mut handles = Vec::with_capacity(hosts.len());
     for host in hosts {
         let proxy = db.get_proxy(host.proxy_id).ok().flatten();
+        let jump_chain: Vec<(SshHostInfo, Option<crate::models::ProxyInfo>)> = jump_map
+            .get(&host.ssh_id)
+            .map(|ids| {
+                ids.iter()
+                    .filter_map(|&jid| {
+                        let jh = all_hosts.iter().find(|h| h.ssh_id == jid)?.clone();
+                        let jp = db.get_proxy(jh.proxy_id).ok().flatten();
+                        Some((jh, jp))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let host_port = format!("{}:{}", host.host, host.port);
+        let expected_fp = known_hosts
+            .iter()
+            .find(|k| k.host_port == host_port)
+            .map(|k| k.fingerprint.clone());
+        let connect_opts = crate::ssh::SshConnectOptions {
+            algorithm_mode: settings.ssh_algorithm_mode,
+            keepalive_secs: settings.ssh_keepalive_secs,
+            otp_code: None,
+            known_host_policy: settings.known_host_policy,
+            expected_fingerprint: expected_fp,
+        };
         let cmd = command.to_string();
         handles.push(tokio::spawn(async move {
             let started = Instant::now();
             let host_addr = format!("{}:{}", host.host, host.port);
-            match SshClient::connect(&host, proxy.as_ref()).await {
+            match SshClient::connect_with_options(&host, proxy.as_ref(), &jump_chain, connect_opts).await {
                 Ok(client) => {
                     let exec_res = client.exec(&cmd).await;
                     let _ = client.disconnect().await;

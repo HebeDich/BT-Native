@@ -23,9 +23,15 @@ impl PanelClient {
         let mut builder = reqwest::Client::builder()
             .danger_accept_invalid_certs(true)
             .timeout(timeout)
+            .connect_timeout(timeout.min(Duration::from_secs(8)))
+            .tcp_nodelay(true)
+            .pool_max_idle_per_host(16)
             .user_agent("BT-Panel/PcClient 2.0");
         if let Some(p) = proxy {
             builder = builder.proxy(reqwest::Proxy::all(p.to_url_string())?);
+        } else {
+            // Direct panels must not silently fall back to OS / env system proxies.
+            builder = builder.no_proxy();
         }
         Ok(Self {
             http: builder.build()?,

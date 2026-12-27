@@ -3,7 +3,7 @@
 //! command block tracking & folding, visual BEL tracking, plaintext session logging,
 //! scrollback search, multi-click semantic/line selection, and configurable Backspace/Delete encoding.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -19,6 +19,7 @@ use bt_core::{EventBus, TerminalBackspaceSeq, TerminalDeleteSeq, WorkspaceEvent}
 use parking_lot::Mutex;
 use uuid::Uuid;
 
+use crate::cache::SynchronizedOutputBuffer;
 use crate::logger::SessionLogger;
 use crate::recorder::SessionRecorder;
 use crate::semantic::{CommandBlock, SemanticSignal, SemanticTracker};
@@ -127,6 +128,8 @@ pub struct TerminalSnapshot {
     pub history_size: usize,
     /// Monotonic absolute line number for each visible row (`0..rows`).
     pub row_abs_lines: Vec<u64>,
+    /// Optional local `HHMMSS` packed timestamp recorded when each line received output.
+    pub row_timestamps: Vec<Option<u32>>,
     pub command_blocks: Vec<CommandBlock>,
     pub cells: Vec<RenderCell>,
     pub cursor: RenderCursor,
@@ -160,6 +163,8 @@ pub struct TerminalEmulator {
     size: Mutex<GridSize>,
     semantic: Mutex<SemanticTracker>,
     search: Mutex<SearchState>,
+    sync_output: Mutex<SynchronizedOutputBuffer>,
+    line_timestamps: Mutex<HashMap<u64, u32>>,
     output_bytes: AtomicU64,
     last_seen_bell: AtomicU64,
 }
@@ -203,9 +208,49 @@ impl TerminalEmulator {
             size: Mutex::new(size),
             semantic: Mutex::new(SemanticTracker::new()),
             search: Mutex::new(SearchState::default()),
+            sync_output: Mutex::new(SynchronizedOutputBuffer::new(true)),
+            line_timestamps: Mutex::new(HashMap::new()),
             output_bytes: AtomicU64::new(0),
             last_seen_bell: AtomicU64::new(0),
         }
+    }
+
+    pub fn set_sync_output_enabled(&self, enabled: bool) {
+        self.sync_output.lock().enabled = enabled;
+    }
+
+    /// Returns true when the terminal is currently in Alternate Screen mode (`vim`, `htop`, `less`, `tmux`).
+    pub fn is_alt_screen(&self) -> bool {
+        self.term.lock().mode().contains(TermMode::ALT_SCREEN)
+    }
+
+    /// Returns the last `max_lines` non-empty lines from scrollback + screen for AI Assistant context.
+    pub fn recent_output_text(&self, max_lines: usize) -> String {
+        let term = self.term.lock();
+        let grid = term.grid();
+        let cols = term.columns();
+        let screen_lines = term.screen_lines() as i32;
+        let history = grid.history_size() as i32;
+        let start_line = (-history).max(screen_lines - (max_lines.clamp(10, 300) as i32));
+        let mut lines = Vec::new();
+        for idx in start_line..screen_lines {
+            let row = &grid[Line(idx)];
+            let mut s = String::with_capacity(cols);
+            for c in 0..cols {
+                let cell = &row[Column(c)];
+                if !cell.flags.contains(CellFlags::WIDE_CHAR_SPACER) {
+                    s.push(if cell.c == '\0' { ' ' } else { cell.c });
+                }
+            }
+            let trimmed = s.trim_end();
+            if !trimmed.is_empty() {
+                lines.push(trimmed.to_string());
+            }
+        }
+        if lines.len() > max_lines {
+            lines = lines.split_off(lines.len() - max_lines);
+        }
+        lines.join("\n")
     }
 
     pub fn set_recorder(&self, rec: Option<Arc<SessionRecorder>>) {
@@ -291,11 +336,14 @@ impl TerminalEmulator {
             hist + cur_line
         };
 
-        // Advance VT parser first so cursor line reflects output
+        // Advance VT parser through DEC 2026 synchronized output frame buffer
         {
             let mut term = self.term.lock();
             let mut parser = self.parser.lock();
-            parser.advance(&mut *term, bytes);
+            let mut sync = self.sync_output.lock();
+            sync.push(bytes, |ready| {
+                parser.advance(&mut *term, ready);
+            });
         }
 
         let abs_line_after = {
@@ -304,6 +352,21 @@ impl TerminalEmulator {
             let cur_line = term.grid().cursor.point.line.0.max(0) as u64;
             hist + cur_line
         };
+
+        // Record HHMMSS timestamp for newly touched lines (bounded at 4096 entries)
+        {
+            use chrono::Timelike;
+            let now = chrono::Local::now();
+            let packed = now.hour() * 10000 + now.minute() * 100 + now.second();
+            let mut ts = self.line_timestamps.lock();
+            if ts.len() > 4096 {
+                let cutoff = abs_line_after.saturating_sub(2048);
+                ts.retain(|&k, _| k >= cutoff);
+            }
+            for l in abs_line_before..=abs_line_after.min(abs_line_before + 64) {
+                ts.entry(l).or_insert(packed);
+            }
+        }
 
         let signals = self
             .semantic
@@ -711,6 +774,10 @@ impl TerminalEmulator {
             let abs = (history_size as i64 + grid_line).max(0) as u64;
             row_abs_lines.push(abs);
         }
+        let row_timestamps = {
+            let ts = self.line_timestamps.lock();
+            row_abs_lines.iter().map(|l| ts.get(l).copied()).collect()
+        };
 
         let mut cells = Vec::with_capacity(cols * rows);
         for indexed in content.display_iter {
@@ -764,6 +831,7 @@ impl TerminalEmulator {
             display_offset,
             history_size,
             row_abs_lines,
+            row_timestamps,
             command_blocks,
             cells,
             cursor: RenderCursor {

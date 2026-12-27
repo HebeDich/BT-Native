@@ -92,6 +92,7 @@ impl Drop for Socks5RelayServer {
 }
 
 async fn handle_socks5_client(mut client: TcpStream, routes: Socks5RoutingTable) -> Result<()> {
+    let _ = client.set_nodelay(true);
     // 1. Greeting: VER(1) NMETHODS(1) METHODS(N)
     let mut head = [0u8; 2];
     client.read_exact(&mut head).await?;
@@ -140,13 +141,20 @@ async fn handle_socks5_client(mut client: TcpStream, routes: Socks5RoutingTable)
 
     let upstream = match routes.resolve(&target_host) {
         Some(proxy) => connect_via_proxy(&target_host, target_port, &proxy).await,
-        None => TcpStream::connect((target_host.as_str(), target_port))
-            .await
-            .map_err(BtError::from),
+        None => tokio::time::timeout(
+            Duration::from_secs(10),
+            TcpStream::connect((target_host.as_str(), target_port)),
+        )
+        .await
+        .map_err(|_| BtError::Proxy("direct connect timed out".into()))
+        .and_then(|r| r.map_err(BtError::from)),
     };
 
     let mut upstream = match upstream {
-        Ok(s) => s,
+        Ok(s) => {
+            let _ = s.set_nodelay(true);
+            s
+        }
         Err(err) => {
             let _ = client.write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
             return Err(err);
@@ -166,7 +174,26 @@ pub async fn connect_via_proxy(
     target_port: u16,
     proxy: &ProxyInfo,
 ) -> Result<TcpStream> {
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        connect_via_proxy_inner(target_host, target_port, proxy),
+    )
+    .await
+    .map_err(|_| {
+        BtError::Proxy(format!(
+            "proxy tunnel connect timed out ({}:{})",
+            proxy.proxy_ip, proxy.proxy_port
+        ))
+    })?
+}
+
+async fn connect_via_proxy_inner(
+    target_host: &str,
+    target_port: u16,
+    proxy: &ProxyInfo,
+) -> Result<TcpStream> {
     let mut stream = TcpStream::connect((proxy.proxy_ip.as_str(), proxy.proxy_port)).await?;
+    let _ = stream.set_nodelay(true);
     match proxy.proxy_type {
         ProxyType::Http | ProxyType::Https => {
             use base64::Engine as _;
@@ -227,10 +254,23 @@ pub async fn connect_via_proxy(
                 return Err(BtError::Proxy("SOCKS5 no acceptable auth method".into()));
             }
 
-            let host_bytes = target_host.as_bytes();
-            let mut conn_req = Vec::with_capacity(7 + host_bytes.len());
-            conn_req.extend_from_slice(&[0x05, 0x01, 0x00, 0x03, host_bytes.len() as u8]);
-            conn_req.extend_from_slice(host_bytes);
+            let mut conn_req = Vec::with_capacity(7 + target_host.len());
+            if let Ok(ip) = target_host.parse::<IpAddr>() {
+                match ip {
+                    IpAddr::V4(v4) => {
+                        conn_req.extend_from_slice(&[0x05, 0x01, 0x00, 0x01]);
+                        conn_req.extend_from_slice(&v4.octets());
+                    }
+                    IpAddr::V6(v6) => {
+                        conn_req.extend_from_slice(&[0x05, 0x01, 0x00, 0x04]);
+                        conn_req.extend_from_slice(&v6.octets());
+                    }
+                }
+            } else {
+                let host_bytes = target_host.as_bytes();
+                conn_req.extend_from_slice(&[0x05, 0x01, 0x00, 0x03, host_bytes.len() as u8]);
+                conn_req.extend_from_slice(host_bytes);
+            }
             conn_req.extend_from_slice(&target_port.to_be_bytes());
             stream.write_all(&conn_req).await?;
 
@@ -268,7 +308,9 @@ pub async fn connect_via_proxy(
 pub async fn test_proxy_connectivity(proxy: &ProxyInfo) -> Result<u64> {
     let client = reqwest::Client::builder()
         .danger_accept_invalid_certs(true)
+        .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(6))
+        .tcp_nodelay(true)
         .proxy(reqwest::Proxy::all(proxy.to_url_string())?)
         .build()?;
     let start = Instant::now();

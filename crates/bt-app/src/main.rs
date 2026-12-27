@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! BT-Native: GPUI + GPUI Kit + alacritty_terminal + russh + per-panel reverse proxy.
 
+mod features;
 mod split_tree;
 mod state;
 mod theme_sync;

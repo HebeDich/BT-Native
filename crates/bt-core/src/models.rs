@@ -658,17 +658,40 @@ pub struct ProxyInfo {
 
 impl ProxyInfo {
     /// Builds a proxy URL (`http://user:pass@ip:port` or `socks5h://...`).
+    ///
+    /// Special characters in username/password are percent-encoded so `reqwest::Proxy`
+    /// never fails to parse credentials containing `@`, `:`, `/`, `#`, `?`, or `%`.
     pub fn to_url_string(&self) -> String {
         let scheme = self.proxy_type.scheme();
+        let host = if self.proxy_ip.contains(':') && !self.proxy_ip.starts_with('[') {
+            format!("[{}]", self.proxy_ip)
+        } else {
+            self.proxy_ip.clone()
+        };
         if !self.proxy_username.is_empty() || !self.proxy_password.is_empty() {
             format!(
-                "{scheme}://{}:{}@{}:{}",
-                self.proxy_username, self.proxy_password, self.proxy_ip, self.proxy_port
+                "{scheme}://{}:{}@{host}:{}",
+                percent_encode_userinfo(&self.proxy_username),
+                percent_encode_userinfo(&self.proxy_password),
+                self.proxy_port
             )
         } else {
-            format!("{scheme}://{}:{}", self.proxy_ip, self.proxy_port)
+            format!("{scheme}://{host}:{}", self.proxy_port)
         }
     }
+}
+
+fn percent_encode_userinfo(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1150,6 +1173,82 @@ pub struct AppSettings {
     pub ide_line_height: Option<f32>,
     #[serde(default)]
     pub ide_show_hidden_files: bool,
+
+    // --- NyaTerm P0/P1/P2 Network, Terminal, SFTP, Security & Appearance Extensions ---
+    #[serde(default)]
+    pub ssh_algorithm_mode: crate::ssh::SshAlgorithmMode,
+    #[serde(default = "default_keepalive_secs")]
+    pub ssh_keepalive_secs: u64,
+    #[serde(default)]
+    pub known_host_policy: crate::ssh::KnownHostPolicy,
+    #[serde(default = "default_true")]
+    pub sftp_follow_cwd: bool,
+    #[serde(default = "default_sftp_concurrency")]
+    pub sftp_concurrency: usize,
+    #[serde(default = "default_true")]
+    pub sftp_preserve_timestamps: bool,
+    #[serde(default)]
+    pub terminal_show_gutter_line_numbers: bool,
+    #[serde(default)]
+    pub terminal_show_gutter_timestamps: bool,
+    #[serde(default = "default_true")]
+    pub terminal_action_links: bool,
+    #[serde(default = "default_true")]
+    pub terminal_autocomplete: bool,
+    #[serde(default = "default_true")]
+    pub terminal_sync_output: bool,
+    #[serde(default = "default_true")]
+    pub terminal_large_output_guard: bool,
+    #[serde(default)]
+    pub idle_lock_minutes: u32,
+    #[serde(default)]
+    pub launch_at_login: bool,
+    #[serde(default = "default_true")]
+    pub confirm_close_all_tabs: bool,
+    #[serde(default = "default_true")]
+    pub danger_command_guard: bool,
+    #[serde(default)]
+    pub wallpaper_path: String,
+    #[serde(default)]
+    pub wallpaper_sizing: WallpaperSizing,
+    #[serde(default = "default_wallpaper_opacity")]
+    pub wallpaper_opacity: f32,
+    #[serde(default = "default_wallpaper_content_opacity")]
+    pub wallpaper_content_opacity: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum WallpaperSizing {
+    #[default]
+    Cover,
+    Contain,
+    Stretch,
+    Tile,
+}
+
+impl WallpaperSizing {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Cover => "铺满裁切 (Cover)",
+            Self::Contain => "完整适配 (Contain)",
+            Self::Stretch => "拉伸填充 (Stretch)",
+            Self::Tile => "平铺 (Tile)",
+        }
+    }
+}
+
+fn default_keepalive_secs() -> u64 {
+    25
+}
+fn default_sftp_concurrency() -> usize {
+    3
+}
+fn default_wallpaper_opacity() -> f32 {
+    0.25
+}
+fn default_wallpaper_content_opacity() -> f32 {
+    0.92
 }
 
 impl AppSettings {
@@ -1249,6 +1348,26 @@ impl Default for AppSettings {
             ide_font_size: None,
             ide_line_height: None,
             ide_show_hidden_files: false,
+            ssh_algorithm_mode: crate::ssh::SshAlgorithmMode::Standard,
+            ssh_keepalive_secs: default_keepalive_secs(),
+            known_host_policy: crate::ssh::KnownHostPolicy::TrustOnFirstUse,
+            sftp_follow_cwd: true,
+            sftp_concurrency: default_sftp_concurrency(),
+            sftp_preserve_timestamps: true,
+            terminal_show_gutter_line_numbers: false,
+            terminal_show_gutter_timestamps: false,
+            terminal_action_links: true,
+            terminal_autocomplete: true,
+            terminal_sync_output: true,
+            terminal_large_output_guard: true,
+            idle_lock_minutes: 0,
+            launch_at_login: false,
+            confirm_close_all_tabs: true,
+            danger_command_guard: true,
+            wallpaper_path: String::new(),
+            wallpaper_sizing: WallpaperSizing::Cover,
+            wallpaper_opacity: default_wallpaper_opacity(),
+            wallpaper_content_opacity: default_wallpaper_content_opacity(),
         }
     }
 }
@@ -1297,5 +1416,25 @@ mod tests {
             evaluate_expire_state(normal, noon_today),
             ExpireState::Normal(d) if d > 30
         ));
+    }
+
+    #[test]
+    fn encodes_proxy_credentials_and_ipv6_hosts() {
+        let px = ProxyInfo {
+            proxy_id: 1,
+            proxy_name: "p".into(),
+            proxy_ip: "::1".into(),
+            proxy_port: 1080,
+            proxy_status: 0,
+            proxy_type: ProxyType::Socks5,
+            proxy_username: "user@corp".into(),
+            proxy_password: "p:w/d#1%".into(),
+            addtime: 0,
+            update_time: 0,
+        };
+        assert_eq!(
+            px.to_url_string(),
+            "socks5h://user%40corp:p%3Aw%2Fd%231%25@[::1]:1080"
+        );
     }
 }

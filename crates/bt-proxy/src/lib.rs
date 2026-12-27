@@ -3,4 +3,4 @@
 pub mod gateway;
 pub mod ws;
 
-pub use gateway::{ActivePanelGateway, PanelGatewayManager};
+pub use gateway::{ActivePanelGateway, PanelGatewayManager, map_remote_url_to_local};

@@ -8,22 +8,25 @@
 //! - BT Cloud encrypted sync + keyboard shortcuts (Ctrl+1..9, Ctrl+Tab, Ctrl+W)
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bt_core::{
     AppearanceMode, AppSettings, BatchCrontab, BatchExecRecord, BatchScript, BatchSoftware,
-    CloudSyncClient, CloudSyncConfig, CommonShell, CustomThemeDef, HostExecOutput, HostMonitor,
-    I18nCatalog, InstallScriptItem, PanelAuthType, PanelClient, PanelDownload, PanelGroup,
-    PanelInfo, PanelLoadSnapshot, ProxyInfo, ProxyType, ScreenRecording, SoftwareAction,
-    SshAuthType, SshClient, SshGroup, SshHostInfo, TerminalHighlightRule, TerminalTriggerRule,
-    TriggerAction, TriggerMatchMode, check_for_updates, deploy_crontab_to_hosts,
+    CloudSyncClient, CloudSyncConfig, CommandRiskLevel, CommonShell, CustomThemeDef,
+    HostExecOutput, HostMonitor, I18nCatalog, InstallScriptItem, PanelAuthType, PanelClient,
+    PanelDownload, PanelGroup, PanelInfo, PanelLoadSnapshot, ProxyInfo, ProxyType,
+    ScreenRecording, SoftwareAction, SshAuthType, SshClient, SshGroup, SshHostInfo,
+    TelemetryHistory, TerminalHighlightRule, TerminalTriggerRule, TriggerAction, TriggerMatchMode,
+    WallpaperSizing, assess_command_risk, check_for_updates, deploy_crontab_to_hosts,
     execute_crontab_now, execute_script_on_hosts, execute_software_action, is_theme_light,
     launch_rdp, parse_mstsc_options, test_proxy_connectivity,
 };
 use bt_terminal::{
-    CastRecording, SessionLogger, SessionRecorder, TerminalView, TransferEvent, TransferTrigger,
-    run_trzsz_download, run_trzsz_upload, trzsz_cancel_action_frame,
+    CastRecording, SessionLogger, SessionRecorder, TerminalView, TerminalVisibility,
+    TransferEvent, TransferTrigger, run_trzsz_download, run_trzsz_upload,
+    trzsz_cancel_action_frame,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -37,13 +40,18 @@ use gpui_kit::component::{
 use gpui_kit::prelude::*;
 use gpui_kit::{
     Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
-    ParentElement, PathPromptOptions, Render, SharedString, StatefulInteractiveElement, Styled,
-    Window, div, px,
+    MouseButton, ObjectFit, ParentElement, PathPromptOptions, Render, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, img, px,
 };
 use uuid::Uuid;
 
 #[cfg(feature = "webview")]
 use gpui_webview::WebView;
+
+use crate::features::{
+    AiNotesFeatureState, DangerCommandConfirm, DangerDispatchTarget, NetworkTunnelFeatureState,
+    RemoteOpsFeatureState, SecurityVaultFeatureState, TransfersFeatureState,
+};
 
 use crate::split_tree::SplitAxis;
 use crate::state::{
@@ -227,6 +235,13 @@ pub struct MainWorkspace {
     pub trig_value_input: Entity<InputState>,
     pub new_trigger_regex: bool,
     pub new_trigger_action_kind: u8,
+
+    // P0/P1/P2 Domain Feature States (NyaTerm-inspired modular decomposition)
+    pub remote_ops: RemoteOpsFeatureState,
+    pub network: NetworkTunnelFeatureState,
+    pub transfers: TransfersFeatureState,
+    pub vault: SecurityVaultFeatureState,
+    pub ai_notes: AiNotesFeatureState,
 }
 
 impl MainWorkspace {
@@ -304,6 +319,61 @@ impl MainWorkspace {
         })
         .detach();
 
+        // Background idle auto-lock watcher (checks every 15s)
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(15))
+                    .await;
+                let ok = this.update(cx, |ws, cx| {
+                    let mins = ws.settings.idle_lock_minutes;
+                    if mins > 0
+                        && !ws.locked
+                        && ws.services.db.has_lock_password()
+                        && ws.vault.last_activity_at.elapsed() >= Duration::from_secs(mins as u64 * 60)
+                    {
+                        ws.locked = true;
+                        ws.lock_error.clear();
+                        ws.hide_inactive_webviews(cx);
+                        cx.notify();
+                    }
+                });
+                if ok.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        // Smart 1s live UI refresh ticker (only redraws when Transfers / Active Tunnels / OTP panel is visible)
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(1))
+                    .await;
+                let ok = this.update(cx, |ws, cx| {
+                    if ws.locked {
+                        return;
+                    }
+                    let transfers_live = ws.right_drawer_open
+                        && ws.right_tool == RightToolSection::Transfers
+                        && ws.transfers.queue.active_count() > 0;
+                    let tunnels_live = ws.active_section == ActivitySection::Tunnels
+                        && ws.network.manager.active_count() > 0;
+                    let otp_live = ws.active_section == ActivitySection::Settings
+                        && ws.settings_sub_tab == SettingsSubTab::VaultAi
+                        && !ws.vault.otp_entries.is_empty();
+                    if transfers_live || tunnels_live || otp_live {
+                        cx.notify();
+                    }
+                });
+                if ok.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
         let update_feed_default = settings.update_feed_url.clone();
         let rdp_cmd_default = settings.rdp_custom_command.clone();
         let pf_expire = cx.new(|cx| DatePickerState::new(window, cx).date_format("%Y-%m-%d"));
@@ -352,7 +422,28 @@ impl MainWorkspace {
         let trig_value_input =
             mk_input("动作值 (通知内容 / 发送文本 / URL，支持 ${match})", "", false, window, cx);
 
+        let remote_ops = RemoteOpsFeatureState::new(window, cx);
+        let network = NetworkTunnelFeatureState::new(&services, window, cx);
+        let transfers = TransfersFeatureState::new(settings.sftp_concurrency);
+        let vault = SecurityVaultFeatureState::new(&services, window, cx);
+        let ai_notes = AiNotesFeatureState::new(&services, window, cx);
+
         let _enter_subs = vec![
+            cx.subscribe_in(&network.quick_connect_input, window, |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { secondary: false, shift: false }) {
+                    this.open_temporary_quick_connect(window, cx);
+                }
+            }),
+            cx.subscribe_in(&ai_notes.chat_input, window, |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { secondary: false, shift: false }) {
+                    this.send_ai_prompt_action(None, true, window, cx);
+                }
+            }),
+            cx.subscribe_in(&term_cmd_input, window, |_, _, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
             cx.subscribe_in(&lock_password_input, window, |this, _, ev: &InputEvent, window, cx| {
                 if matches!(ev, InputEvent::PressEnter { secondary: false, shift: false }) && this.locked {
                     this.try_unlock_app(window, cx);
@@ -618,6 +709,12 @@ impl MainWorkspace {
             trig_value_input,
             new_trigger_regex: true,
             new_trigger_action_kind: 0,
+
+            remote_ops,
+            network,
+            transfers,
+            vault,
+            ai_notes,
         }
     }
 
@@ -727,11 +824,22 @@ impl MainWorkspace {
         if self.locked {
             return;
         }
+        self.vault.last_activity_at = Instant::now();
         let mods = &event.keystroke.modifiers;
         let key = event.keystroke.key.as_str();
 
         // Esc closes active popups, command palette, context menus, confirm dialogs, or Mini IDE overlays
         if key.eq_ignore_ascii_case("escape") {
+            if self.vault.pending_danger.is_some() {
+                self.vault.pending_danger = None;
+                cx.notify();
+                return;
+            }
+            if self.transfers.preview_modal.is_some() {
+                self.transfers.preview_modal = None;
+                cx.notify();
+                return;
+            }
             if self.command_palette_open {
                 self.close_command_palette(cx);
                 return;
@@ -1223,6 +1331,14 @@ impl MainWorkspace {
             Ok(saved_id) => {
                 self.panels = self.services.db.list_panels(None, None).unwrap_or_default();
                 let updated = self.editing_panel_id > 0;
+                if updated {
+                    // Recycle any active reverse-proxy gateway for this panel so URL / proxy / BasicAuth
+                    // changes take effect immediately on next navigation or reopen.
+                    let gw = self.services.gateway.clone();
+                    self.services.tokio.spawn(async move {
+                        gw.close_panel(saved_id).await;
+                    });
+                }
                 self.reset_panel_form(window, cx);
                 self.show_panel_modal = false;
                 self.poll_single_panel_load(saved_id, cx);
@@ -1462,13 +1578,21 @@ impl MainWorkspace {
         };
         self.set_status("正在通过 SFTP 自动开启 /www/server/panel/config/api.json ...", cx);
         let services = self.services.clone();
+        let jump_chain = self.resolve_jump_chain_for(host.ssh_id);
+        let connect_opts = self.build_ssh_connect_options(&host);
 
         cx.spawn(async move |this, cx| {
             let tokio = services.tokio.clone();
             let res = tokio
                 .spawn(async move {
                     let proxy = services.db.get_proxy(host.proxy_id).ok().flatten();
-                    let client = SshClient::connect(&host, proxy.as_ref()).await?;
+                    let client = SshClient::connect_with_options(
+                        &host,
+                        proxy.as_ref(),
+                        &jump_chain,
+                        connect_opts,
+                    )
+                    .await?;
                     let sftp = client.open_sftp().await?;
                     let token = sftp.enable_bt_panel_api().await?;
                     let _ = client.disconnect().await;
@@ -1553,13 +1677,32 @@ impl MainWorkspace {
         &mut self,
         panel_id: i64,
         external_browser: bool,
-        window: &mut Window,
+        #[cfg_attr(not(feature = "webview"), allow(unused_variables))] window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(panel) = self.panels.iter().find(|p| p.panel_id == panel_id).cloned() else {
             return;
         };
         let use_external = external_browser || self.settings.prefer_external_browser_for_panel;
+
+        // If an embedded tab for this panel is already open, switch to it immediately instead
+        // of spawning a redundant WebView2 instance and gateway request.
+        if !use_external {
+            if let Some(existing_id) = self.tabs.iter().find_map(|t| match t {
+                WorkspaceTab::PanelWebView(p) if p.panel_id == panel_id => Some(p.id),
+                _ => None,
+            }) {
+                self.active_tab_id = Some(existing_id);
+                self.active_section = ActivitySection::Terminals;
+                if self.right_drawer_open && self.right_tool != RightToolSection::Downloads {
+                    self.right_drawer_open = false;
+                }
+                self.hide_inactive_webviews(cx);
+                self.set_status(format!("已切换至已打开的面板「{}」", panel.title), cx);
+                return;
+            }
+        }
+
         self.set_status(format!("正在为「{}」建立本地反代网关...", panel.title), cx);
 
         let services = self.services.clone();
@@ -1568,10 +1711,27 @@ impl MainWorkspace {
 
         if !use_external {
             #[cfg(feature = "webview")]
-            let webview_entity = cx.new(|cx| {
-                let builder = wry::WebViewBuilder::new();
-                WebView::build(builder, window, cx).expect("failed to build gpui-webview")
-            });
+            let webview_entity = {
+                let webview_data_dir = services.webview_data_dir.clone();
+                let is_dark = self.settings.dark_mode;
+                cx.new(|cx| {
+                    let mut web_ctx = wry::WebContext::new(Some(webview_data_dir));
+                    #[allow(unused_mut)]
+                    let mut builder = wry::WebViewBuilder::new_with_web_context(&mut web_ctx)
+                        .with_html(panel_loading_html(&panel.title, is_dark));
+                    #[cfg(target_os = "windows")]
+                    {
+                        use wry::WebViewBuilderExtWindows as _;
+                        // Local panel gateway binds strictly to 127.0.0.1; bypass Windows WPAD/system
+                        // proxy auto-detection so WebView2 never stalls seconds resolving proxy rules
+                        // for loopback traffic.
+                        builder = builder.with_additional_browser_args(
+                            "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --no-proxy-server",
+                        );
+                    }
+                    WebView::build(builder, window, cx).expect("failed to build gpui-webview")
+                })
+            };
 
             self.tabs.push(WorkspaceTab::PanelWebView(PanelWebViewTab {
                 id: tab_id,
@@ -1598,18 +1758,52 @@ impl MainWorkspace {
             let result: anyhow::Result<String> = tokio
                 .spawn(async move {
                     let proxy = services.db.get_proxy(panel.proxy_id).ok().flatten();
-                    let client = PanelClient::build(proxy.as_ref(), Duration::from_secs(8))?;
-                    let login_url = match client.get_tmp_login_url(&panel).await {
-                        Ok(u) => u,
-                        Err(e) => {
-                            tracing::warn!("tmp_token fallback to panel url: {e}");
-                            panel.url.clone()
+
+                    // Start the local reverse proxy & warm the upstream TCP/TLS/proxy pool
+                    // concurrently with `get_tmp_login_url` instead of waiting serially.
+                    let fallback_url = if !panel.admin_path.is_empty() {
+                        format!(
+                            "{}/{}",
+                            panel.url.trim_end_matches('/'),
+                            panel.admin_path.trim_start_matches('/')
+                        )
+                    } else {
+                        panel.url.clone()
+                    };
+
+                    let gw_mgr = services.gateway.clone();
+                    let panel_for_gw = panel.clone();
+                    let proxy_for_gw = proxy.clone();
+                    let fallback_for_gw = fallback_url.clone();
+                    let gw_fut = async move {
+                        gw_mgr
+                            .ensure_panel(&panel_for_gw, proxy_for_gw, &fallback_for_gw)
+                            .await
+                    };
+
+                    let token_fut = async {
+                        if matches!(
+                            panel.auth_type,
+                            PanelAuthType::Api | PanelAuthType::AppToken
+                        ) {
+                            let client =
+                                PanelClient::build(proxy.as_ref(), Duration::from_secs(5))?;
+                            match client.get_tmp_login_url(&panel).await {
+                                Ok(u) => Ok::<String, anyhow::Error>(u),
+                                Err(e) => {
+                                    tracing::warn!("tmp_token fallback to panel url: {e}");
+                                    Ok(fallback_url.clone())
+                                }
+                            }
+                        } else {
+                            Ok(fallback_url.clone())
                         }
                     };
-                    let (_addr, mapped_url) = services
-                        .gateway
-                        .ensure_panel(&panel, proxy, &login_url)
-                        .await?;
+
+                    let (gw_res, token_res) = tokio::join!(gw_fut, token_fut);
+                    let (local_addr, _) = gw_res?;
+                    let login_url = token_res.unwrap_or(fallback_url);
+                    let mapped_url = bt_proxy::map_remote_url_to_local(local_addr, &login_url);
                     Ok(mapped_url)
                 })
                 .await
@@ -1795,12 +1989,20 @@ impl MainWorkspace {
         self.ssh_test_status = "正在测试连接...".into();
         cx.notify();
         let services = self.services.clone();
+        let jump_chain = self.resolve_jump_chain_for(info.ssh_id);
+        let connect_opts = self.build_ssh_connect_options(&info);
         cx.spawn(async move |this, cx| {
             let tokio = services.tokio.clone();
             let res = tokio
                 .spawn(async move {
                     let proxy = services.db.get_proxy(info.proxy_id).ok().flatten();
-                    SshClient::test_connection(&info, proxy.as_ref()).await
+                    SshClient::test_connection_with_options(
+                        &info,
+                        proxy.as_ref(),
+                        &jump_chain,
+                        connect_opts,
+                    )
+                    .await
                 })
                 .await
                 .unwrap_or_else(|e| Err(bt_core::BtError::Ssh(e.to_string())));
@@ -2066,6 +2268,8 @@ impl MainWorkspace {
         let auto_log = self.settings.terminal_session_log_auto;
         let strip_ansi = self.settings.terminal_session_log_strip_ansi;
         let log_dir = self.effective_session_log_dir();
+        let jump_chain = self.resolve_jump_chain_for(host.ssh_id);
+        let connect_opts = self.build_ssh_connect_options(&host);
 
         cx.spawn(async move |this, cx| {
             let tokio = services.tokio.clone();
@@ -2073,7 +2277,15 @@ impl MainWorkspace {
                 .spawn(async move {
                     let t0 = std::time::Instant::now();
                     let proxy = services.db.get_proxy(host.proxy_id).ok().flatten();
-                    let client = Arc::new(SshClient::connect(&host, proxy.as_ref()).await?);
+                    let client = Arc::new(
+                        SshClient::connect_with_options(
+                            &host,
+                            proxy.as_ref(),
+                            &jump_chain,
+                            connect_opts,
+                        )
+                        .await?,
+                    );
                     let rtt_ms = t0.elapsed().as_millis() as u64;
                     let transport = client
                         .open_shell(
@@ -2107,6 +2319,10 @@ impl MainWorkspace {
 
             let _ = this.update(cx, |ws, cx| match connect_res {
                 Ok((client, transport, sftp, root_entries, users, host, rtt_ms)) => {
+                    if let Some((alg, fp)) = client.server_key_fingerprint() {
+                        let hp = format!("{}:{}", host.host, host.port);
+                        ws.record_known_host_key(&hp, alg, fp);
+                    }
                     term_view.update(cx, |view, cx| {
                         view.attach_transport(transport, cx);
                         if let Some(cmd) = init_cmd {
@@ -2479,7 +2695,7 @@ impl MainWorkspace {
         }
     }
 
-    /// Opens native OS multi-file picker and uploads all selected local files to the active SFTP directory.
+    /// Opens native OS multi-file picker and enqueues all selected local files into the SFTP Transfer Queue.
     pub fn sftp_upload_with_dialog(&mut self, tab_id: Uuid, cx: &mut Context<Self>) {
         let (sftp, cur_dir) = match self.tabs.iter().find_map(|t| match t {
             WorkspaceTab::Terminal(tt) if tt.id == tab_id => {
@@ -2500,7 +2716,9 @@ impl MainWorkspace {
             multiple: true,
             prompt: Some(format!("选择要上传至 {cur_dir} 的本地文件").into()),
         });
-        let tokio = self.services.tokio.clone();
+        let queue = self.transfers.queue.clone();
+        let rt = self.services.tokio.handle().clone();
+        let preserve = self.settings.sftp_preserve_timestamps;
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(paths))) = rx.await else {
                 return;
@@ -2509,35 +2727,55 @@ impl MainWorkspace {
                 return;
             }
             let count = paths.len();
+            let mut ids = Vec::with_capacity(count);
+            for p in paths {
+                let fname = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("upload.bin");
+                let remote = format!("{}/{}", cur_dir.trim_end_matches('/'), fname);
+                let id = queue.enqueue(
+                    &rt,
+                    sftp.clone(),
+                    bt_core::TransferDirection::Upload,
+                    p,
+                    remote,
+                    false,
+                    preserve,
+                );
+                ids.push(id);
+            }
             let _ = this.update(cx, |ws, cx| {
-                ws.set_status(format!("正在通过 SFTP 上传 {count} 个文件至 {cur_dir}..."), cx);
+                ws.right_tool = RightToolSection::Transfers;
+                ws.right_drawer_open = true;
+                ws.set_status(format!("已加入 {count} 个文件到 SFTP 上传队列"), cx);
             });
-            let dir_for_upload = cur_dir.clone();
-            let res = tokio
-                .spawn(async move {
-                    let mut total_bytes = 0u64;
-                    let mut uploaded = 0usize;
-                    for p in paths {
-                        let fname = p
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("upload.bin");
-                        let remote = format!("{}/{}", dir_for_upload.trim_end_matches('/'), fname);
-                        let n = sftp.upload_file(&p, &remote).await?;
-                        total_bytes += n as u64;
-                        uploaded += 1;
-                    }
-                    Ok::<_, bt_core::BtError>((uploaded, total_bytes))
-                })
-                .await
-                .unwrap_or_else(|e| Err(bt_core::BtError::Sftp(e.to_string())));
-            let _ = this.update(cx, |ws, cx| match res {
-                Ok((n, bytes)) => {
-                    ws.set_status(format!("SFTP 上传完成: {n} 个文件 ({bytes} B)"), cx);
-                    ws.sftp_navigate(tab_id, cur_dir, cx);
+            // Wait until these queued uploads finish, then refresh SFTP listing
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(450))
+                    .await;
+                let snap = queue.snapshot();
+                let still_active = ids.iter().any(|id| {
+                    snap.iter().any(|it| {
+                        it.id == *id
+                            && matches!(
+                                it.status,
+                                bt_core::TransferStatus::Queued
+                                    | bt_core::TransferStatus::Running
+                                    | bt_core::TransferStatus::Paused
+                            )
+                    })
+                });
+                let _ = this.update(cx, |_, cx| cx.notify());
+                if !still_active {
+                    let _ = this.update(cx, |ws, cx| {
+                        ws.sftp_navigate(tab_id, cur_dir.clone(), cx);
+                        ws.set_status(format!("SFTP 队列上传批次完成 ({count} 个文件)"), cx);
+                    });
+                    break;
                 }
-                Err(e) => ws.set_status(format!("SFTP 上传失败: {e}"), cx),
-            });
+            }
         })
         .detach();
     }
@@ -2651,7 +2889,7 @@ impl MainWorkspace {
         .detach();
     }
 
-    /// Opens native OS Save-As dialog and downloads the remote SFTP file to the chosen path.
+    /// Opens native OS Save-As dialog and enqueues the remote SFTP file into the SFTP Transfer Queue.
     pub fn sftp_download_with_dialog(
         &mut self,
         tab_id: Uuid,
@@ -2665,22 +2903,26 @@ impl MainWorkspace {
         let Some(sftp) = sftp else { return };
         let fname = remote_path.rsplit('/').next().unwrap_or("download.bin").to_string();
         let rx = cx.prompt_for_new_path(&self.services.downloads_dir, Some(&fname));
-        let tokio = self.services.tokio.clone();
+        let queue = self.transfers.queue.clone();
+        let rt = self.services.tokio.handle().clone();
+        let preserve = self.settings.sftp_preserve_timestamps;
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(dest))) = rx.await else {
                 return;
             };
+            queue.enqueue(
+                &rt,
+                sftp,
+                bt_core::TransferDirection::Download,
+                dest.clone(),
+                remote_path.clone(),
+                false,
+                preserve,
+            );
             let _ = this.update(cx, |ws, cx| {
-                ws.set_status(format!("正在下载 {remote_path} -> {}...", dest.display()), cx);
-            });
-            let dest_clone = dest.clone();
-            let res = tokio
-                .spawn(async move { sftp.download_file(&remote_path, &dest_clone).await })
-                .await
-                .unwrap_or_else(|e| Err(bt_core::BtError::Sftp(e.to_string())));
-            let _ = this.update(cx, |ws, cx| match res {
-                Ok(n) => ws.set_status(format!("下载完成 ({n} B) -> {}", dest.display()), cx),
-                Err(e) => ws.set_status(format!("SFTP 下载失败: {e}"), cx),
+                ws.right_tool = RightToolSection::Transfers;
+                ws.right_drawer_open = true;
+                ws.set_status(format!("已加入下载队列: {remote_path} -> {}", dest.display()), cx);
             });
         })
         .detach();
@@ -2869,6 +3111,11 @@ impl MainWorkspace {
                 .unwrap_or_else(|e| Err(bt_core::BtError::Sftp(e.to_string())));
             let _ = this.update(cx, |ws, cx| {
                 if let Ok(telemetry) = res {
+                    ws.remote_ops
+                        .histories
+                        .entry(pane_id)
+                        .or_insert_with(|| TelemetryHistory::new(60))
+                        .push_from(&telemetry);
                     if let Some(WorkspaceTab::Terminal(tab)) =
                         ws.tabs.iter_mut().find(|t| t.id() == tab_id)
                     {
@@ -2987,6 +3234,37 @@ impl MainWorkspace {
     }
 
     pub fn run_selected_batch_script(&mut self, cx: &mut Context<Self>) {
+        let Some(sid) = self.selected_batch_script_id else {
+            self.set_status("请先在左侧选择一个脚本", cx);
+            return;
+        };
+        let Some(script) = self.batch_scripts.iter().find(|s| s.script_id == sid).cloned() else {
+            return;
+        };
+        let host_count = self
+            .ssh_hosts
+            .iter()
+            .filter(|h| self.batch_selected_hosts.contains(&h.ssh_id))
+            .count();
+        if host_count == 0 {
+            self.set_status("请先勾选至少一台目标 SSH 主机", cx);
+            return;
+        }
+        let risk = assess_command_risk(&script.content);
+        if self.settings.danger_command_guard && risk.level >= CommandRiskLevel::High {
+            self.vault.pending_danger = Some(DangerCommandConfirm {
+                command: script.content.clone(),
+                risk,
+                target_summary: format!("批量脚本「{}」({host_count} 台主机)", script.name),
+                target: DangerDispatchTarget::BatchSelectedScript,
+            });
+            cx.notify();
+            return;
+        }
+        self.run_selected_batch_script_unchecked(cx);
+    }
+
+    pub fn run_selected_batch_script_unchecked(&mut self, cx: &mut Context<Self>) {
         let Some(sid) = self.selected_batch_script_id else {
             self.set_status("请先在左侧选择一个脚本", cx);
             return;
@@ -3454,6 +3732,7 @@ impl MainWorkspace {
             ConfirmAction::DeleteSshGroup { id, .. } => self.delete_ssh_group_action(id, cx),
             ConfirmAction::DeleteRecording { id, .. } => self.delete_recording(id, cx),
             ConfirmAction::ClearLockPassword => self.clear_lock_password_action(cx),
+            ConfirmAction::CloseAllTabs { .. } => self.close_all_tabs(cx),
         }
     }
 
@@ -3497,6 +3776,11 @@ impl MainWorkspace {
                 "取消锁屏并明文解密",
                 "确定移除管理密码？本地 SQLite 中的全部面板、SSH 与代理敏感凭据将以明文保存。".to_string(),
                 "确认取消锁屏",
+            ),
+            ConfirmAction::CloseAllTabs { count } => (
+                "关闭全部会话标签页",
+                format!("当前共有 {count} 个已打开的会话/编辑器标签页，确定全部关闭并断开连接吗？"),
+                "确认全部关闭",
             ),
         };
 
@@ -3626,15 +3910,48 @@ impl MainWorkspace {
             update_time: 0,
         });
         let updated = self.editing_proxy_id > 0;
+        let saved_proxy_id = self.editing_proxy_id;
+        if updated {
+            // Recycle active gateways bound to this proxy so edited host/port/auth takes effect.
+            let affected_panel_ids: Vec<i64> = self
+                .panels
+                .iter()
+                .filter(|p| p.proxy_id == saved_proxy_id)
+                .map(|p| p.panel_id)
+                .collect();
+            if !affected_panel_ids.is_empty() {
+                let gw = self.services.gateway.clone();
+                self.services.tokio.spawn(async move {
+                    for pid in affected_panel_ids {
+                        gw.close_panel(pid).await;
+                    }
+                });
+            }
+        }
         self.proxies = self.services.db.list_proxies().unwrap_or_default();
         self.reset_proxy_form(window, cx);
         self.set_status(if updated { "代理已更新" } else { "代理已保存" }, cx);
     }
 
     pub fn delete_proxy(&mut self, proxy_id: i64, cx: &mut Context<Self>) {
+        let affected_panel_ids: Vec<i64> = self
+            .panels
+            .iter()
+            .filter(|p| p.proxy_id == proxy_id)
+            .map(|p| p.panel_id)
+            .collect();
         let _ = self.services.db.delete_proxy(proxy_id);
         self.proxies = self.services.db.list_proxies().unwrap_or_default();
+        self.panels = self.services.db.list_panels(None, None).unwrap_or_default();
         self.proxy_latencies.remove(&proxy_id);
+        if !affected_panel_ids.is_empty() {
+            let gw = self.services.gateway.clone();
+            self.services.tokio.spawn(async move {
+                for pid in affected_panel_ids {
+                    gw.close_panel(pid).await;
+                }
+            });
+        }
         cx.notify();
     }
 
@@ -4192,7 +4509,11 @@ impl MainWorkspace {
         })
     }
 
-    fn teardown_tab(&self, removed: WorkspaceTab, cx: &mut Context<Self>) {
+    fn teardown_tab(
+        &self,
+        removed: WorkspaceTab,
+        #[cfg_attr(not(feature = "webview"), allow(unused_variables))] cx: &mut Context<Self>,
+    ) {
         match removed {
             WorkspaceTab::Terminal(t) => {
                 let mut disconnected: Vec<Arc<SshClient>> = Vec::new();
@@ -4228,37 +4549,59 @@ impl MainWorkspace {
                 if let Some(wv) = p.webview {
                     wv.update(cx, |v, _| v.hide());
                 }
-                let gw = self.services.gateway.clone();
                 let pid = p.panel_id;
-                self.services.tokio.spawn(async move {
-                    gw.close_panel(pid).await;
-                });
+                let still_referenced = self
+                    .tabs
+                    .iter()
+                    .any(|t| matches!(t, WorkspaceTab::PanelWebView(other) if other.panel_id == pid));
+                if !still_referenced {
+                    let gw = self.services.gateway.clone();
+                    self.services.tokio.spawn(async move {
+                        gw.close_panel(pid).await;
+                    });
+                }
             }
             _ => {}
         }
     }
 
     pub fn hide_inactive_webviews(&self, cx: &mut Context<Self>) {
-        #[cfg(feature = "webview")]
-        {
-            let show_stage = !self.locked && self.active_section == ActivitySection::Terminals;
-            for tab in &self.tabs {
-                if let WorkspaceTab::PanelWebView(p) = tab {
-                    let visible = show_stage && self.active_tab_id == Some(p.id);
-                    if let Some(ref wv) = p.webview {
-                        wv.update(cx, |view, _| {
-                            if visible {
-                                view.show();
-                            } else {
-                                view.hide();
-                            }
-                        });
+        let show_stage = !self.locked && self.active_section == ActivitySection::Terminals;
+        for tab in &self.tabs {
+            match tab {
+                WorkspaceTab::PanelWebView(p) => {
+                    #[cfg(feature = "webview")]
+                    {
+                        let visible = show_stage && self.active_tab_id == Some(p.id);
+                        if let Some(ref wv) = p.webview {
+                            wv.update(cx, |view, _| {
+                                if visible {
+                                    view.show();
+                                } else {
+                                    view.hide();
+                                }
+                            });
+                        }
+                    }
+                    #[cfg(not(feature = "webview"))]
+                    let _ = p;
+                }
+                WorkspaceTab::Terminal(t) => {
+                    let tab_visible = show_stage && self.active_tab_id == Some(t.id);
+                    for pane in &t.panes {
+                        let vis = if !tab_visible {
+                            TerminalVisibility::Background
+                        } else if pane.pane_id == t.active_pane_id {
+                            TerminalVisibility::VisibleActive
+                        } else {
+                            TerminalVisibility::VisibleInactive
+                        };
+                        pane.view.update(cx, |v, cx| v.set_visibility(vis, cx));
                     }
                 }
+                _ => {}
             }
         }
-        #[cfg(not(feature = "webview"))]
-        let _ = cx;
     }
 
     // -------------------------------------------------------------------------
@@ -4575,7 +4918,15 @@ impl MainWorkspace {
                                 .xsmall()
                                 .label("关全部")
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.close_all_tabs(cx);
+                                    if this.settings.confirm_close_all_tabs && !this.tabs.is_empty() {
+                                        let count = this.tabs.len();
+                                        this.request_confirm(
+                                            ConfirmAction::CloseAllTabs { count },
+                                            cx,
+                                        );
+                                    } else {
+                                        this.close_all_tabs(cx);
+                                    }
                                 })),
                         )
                     })
@@ -4694,6 +5045,8 @@ impl MainWorkspace {
                     .items_center()
                     .child(rail_btn("rail-panels", IconName::Server, "宝塔面板多机管理", ActivitySection::Panels, cx))
                     .child(rail_btn("rail-terms", IconName::Terminal, "SSH / RDP 终端与 Mini IDE 工作区", ActivitySection::Terminals, cx))
+                    .child(rail_btn("rail-tunnels", IconName::Network, "SSH 隧道 / 跳板机 / 临时直连", ActivitySection::Tunnels, cx))
+                    .child(rail_btn("rail-notes", IconName::BookOpen, "Markdown 运维笔记知识库", ActivitySection::Notes, cx))
                     .child(hairline())
                     .child(rail_btn("rail-batch", IconName::Layers, "多机批量运维 (并发脚本)", ActivitySection::Batch, cx))
                     .child(rail_btn("rail-proxies", IconName::Shield, "代理池管理", ActivitySection::Proxies, cx))
@@ -4776,7 +5129,9 @@ impl MainWorkspace {
             .border_color(theme.border)
             .items_center()
             .child(tool_btn("rt-sftp", IconName::FolderOpen, "SFTP 文件管理器", RightToolSection::Sftp, cx))
-            .child(tool_btn("rt-mon", IconName::Activity, "主机实时监控", RightToolSection::Monitor, cx))
+            .child(tool_btn("rt-xfer", IconName::ArrowUpDown, "SFTP 传输队列 & 自动回传", RightToolSection::Transfers, cx))
+            .child(tool_btn("rt-mon", IconName::Activity, "远程主机运维 (监控/进程/端口/服务/Docker/GPU)", RightToolSection::Monitor, cx))
+            .child(tool_btn("rt-ai", IconName::Bot, "AI 终端运维助手", RightToolSection::Ai, cx))
             .child(tool_btn("rt-snip", IconName::Command, "快捷命令 & 参数化广播", RightToolSection::Snippets, cx))
             .child(tool_btn("rt-rec", IconName::Video, "会话录像", RightToolSection::Recording, cx))
             .child(tool_btn("rt-dl", IconName::Download, "面板下载管理器", RightToolSection::Downloads, cx))
@@ -5072,6 +5427,23 @@ impl Render for MainWorkspace {
         }
 
         let theme = cx.theme().clone();
+        let wallpaper_path = self.settings.wallpaper_path.clone();
+        let has_wallpaper = !wallpaper_path.is_empty() && std::path::Path::new(&wallpaper_path).exists();
+        let wallpaper_fit = match self.settings.wallpaper_sizing {
+            WallpaperSizing::Cover => ObjectFit::Cover,
+            WallpaperSizing::Contain => ObjectFit::Contain,
+            WallpaperSizing::Stretch => ObjectFit::Fill,
+            WallpaperSizing::Tile => ObjectFit::None,
+        };
+        let wallpaper_opacity = self.settings.wallpaper_opacity.clamp(0.05, 1.0);
+        let root_bg = if has_wallpaper {
+            theme
+                .background
+                .opacity(self.settings.wallpaper_content_opacity.clamp(0.50, 1.0))
+        } else {
+            theme.background
+        };
+
         let section = self.active_section;
         let zen = self.zen_mode;
         let show_top_bar = !zen || self.settings.zen_mode_keep_tabbar;
@@ -5110,50 +5482,84 @@ impl Render for MainWorkspace {
             .bg(theme.background)
             .text_color(theme.foreground)
             .track_focus(&self.focus_handle)
-            .on_key_down(cx.listener(Self::handle_global_key_down))
-            .when(show_top_bar, |root| root.child(self.render_top_bar(cx)))
-            .child(
-                h_flex()
-                    .flex_1()
-                    .w_full()
-                    .overflow_hidden()
-                    .when(!zen, |row| row.child(self.render_left_rail(cx)))
-                    .when(show_ssh_sidebar, |row| {
-                        row.child(self.render_ssh_sidebar(window, cx))
-                    })
-                    .child(
-                        div()
-                            .flex_1()
-                            .h_full()
-                            .overflow_hidden()
-                            .child(match section {
-                                ActivitySection::Panels => {
-                                    self.render_panels_dashboard(window, cx).into_any_element()
-                                }
-                                ActivitySection::Terminals => {
-                                    self.render_active_tab_stage(window, cx).into_any_element()
-                                }
-                                ActivitySection::Batch => {
-                                    self.render_batch_view(window, cx).into_any_element()
-                                }
-                                ActivitySection::Proxies => {
-                                    self.render_proxies_view(window, cx).into_any_element()
-                                }
-                                ActivitySection::Recordings => {
-                                    self.render_recordings_view(window, cx).into_any_element()
-                                }
-                                ActivitySection::Extensions => {
-                                    self.render_extensions_view(window, cx).into_any_element()
-                                }
-                                ActivitySection::Settings => {
-                                    self.render_settings_view(window, cx).into_any_element()
-                                }
-                            }),
-                    )
-                    .when(right_open, |row| row.child(self.render_right_host_tools(window, cx)))
-                    .when(show_right_rail, |row| row.child(self.render_right_rail_strip(cx))),
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| {
+                    this.vault.last_activity_at = Instant::now();
+                }),
             )
-            .when(!zen, |root| root.child(self.render_status_bar(cx)))
+            .on_key_down(cx.listener(Self::handle_global_key_down))
+            .when(has_wallpaper, |root| {
+                root.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .overflow_hidden()
+                        .child(
+                            img(PathBuf::from(&wallpaper_path))
+                                .size_full()
+                                .object_fit(wallpaper_fit)
+                                .opacity(wallpaper_opacity),
+                        ),
+                )
+            })
+            .child(
+                v_flex()
+                    .relative()
+                    .size_full()
+                    .bg(root_bg)
+                    .when(show_top_bar, |root| root.child(self.render_top_bar(cx)))
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .w_full()
+                            .overflow_hidden()
+                            .when(!zen, |row| row.child(self.render_left_rail(cx)))
+                            .when(show_ssh_sidebar, |row| {
+                                row.child(self.render_ssh_sidebar(window, cx))
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .h_full()
+                                    .overflow_hidden()
+                                    .child(match section {
+                                        ActivitySection::Panels => {
+                                            self.render_panels_dashboard(window, cx).into_any_element()
+                                        }
+                                        ActivitySection::Terminals => {
+                                            self.render_active_tab_stage(window, cx).into_any_element()
+                                        }
+                                        ActivitySection::Tunnels => {
+                                            self.render_tunnels_view(window, cx).into_any_element()
+                                        }
+                                        ActivitySection::Notes => {
+                                            self.render_notes_view(window, cx).into_any_element()
+                                        }
+                                        ActivitySection::Batch => {
+                                            self.render_batch_view(window, cx).into_any_element()
+                                        }
+                                        ActivitySection::Proxies => {
+                                            self.render_proxies_view(window, cx).into_any_element()
+                                        }
+                                        ActivitySection::Recordings => {
+                                            self.render_recordings_view(window, cx).into_any_element()
+                                        }
+                                        ActivitySection::Extensions => {
+                                            self.render_extensions_view(window, cx).into_any_element()
+                                        }
+                                        ActivitySection::Settings => {
+                                            self.render_settings_view(window, cx).into_any_element()
+                                        }
+                                    }),
+                            )
+                            .when(right_open, |row| {
+                                row.child(self.render_right_host_tools(window, cx))
+                            })
+                            .when(show_right_rail, |row| row.child(self.render_right_rail_strip(cx))),
+                    )
+                    .when(!zen, |root| root.child(self.render_status_bar(cx))),
+            )
             // Floating Zen Mode exit pill when top bar is hidden
             .when(zen && !show_top_bar, |root| {
                 root.child(
@@ -5183,6 +5589,12 @@ impl Render for MainWorkspace {
             .when(self.pending_confirm.is_some(), |root| {
                 root.child(self.render_confirm_modal(cx))
             })
+            .when(self.vault.pending_danger.is_some(), |root| {
+                root.child(self.render_danger_command_modal(cx))
+            })
+            .when(self.transfers.preview_modal.is_some(), |root| {
+                root.child(self.render_remote_preview_modal(cx))
+            })
             .when_some(ctx_menu, |root, menu| {
                 root.child(self.render_terminal_context_menu(menu, window, cx))
             })
@@ -5197,4 +5609,50 @@ impl Render for MainWorkspace {
             })
             .into_any_element()
     }
+}
+
+#[cfg(feature = "webview")]
+fn panel_loading_html(title: &str, dark: bool) -> String {
+    let escaped_title = title
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;");
+    let (bg, fg, muted, ring, track) = if dark {
+        ("#141518", "#e5e7eb", "#9ca3af", "#3b82f6", "rgba(255,255,255,0.12)")
+    } else {
+        ("#f7f8fa", "#111827", "#6b7280", "#2563eb", "rgba(0,0,0,0.10)")
+    };
+    format!(
+        r#"<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  html, body {{
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    background: {bg}; color: {fg};
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+    display: flex; align-items: center; justify-content: center;
+  }}
+  .box {{ text-align: center; }}
+  .spin {{
+    width: 28px; height: 28px; margin: 0 auto 14px;
+    border: 3px solid {track}; border-top-color: {ring};
+    border-radius: 50%; animation: r .8s linear infinite;
+  }}
+  .t {{ font-size: 14px; font-weight: 600; margin-bottom: 6px; }}
+  .s {{ font-size: 12px; color: {muted}; }}
+  @keyframes r {{ to {{ transform: rotate(360deg); }} }}
+</style>
+</head>
+<body>
+  <div class="box">
+    <div class="spin"></div>
+    <div class="t">正在连接面板「{escaped_title}」</div>
+    <div class="s">正在通过本地反代网关建立安全连接，请稍候...</div>
+  </div>
+</body>
+</html>"#
+    )
 }
