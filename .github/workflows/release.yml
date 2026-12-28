@@ -34,11 +34,12 @@ env:
 
 jobs:
   prepare:
-    name: Resolve Client Version
+    name: Resolve Version & Prepare Release
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.resolve_version.outputs.version }}
       tag: ${{ steps.resolve_version.outputs.tag }}
+      should_publish: ${{ steps.resolve_version.outputs.should_publish }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -50,6 +51,8 @@ jobs:
           GITHUB_FULL_REF: ${{ github.ref }}
           GITHUB_SHORT_REF: ${{ github.ref_name }}
           INPUT_VERSION: ${{ inputs.version }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_PUBLISH: ${{ inputs.publish_release }}
         run: |
           set -euo pipefail
           ver=$(awk '
@@ -82,9 +85,34 @@ jobs:
             ver="$clean"
           fi
 
+          should_publish="true"
+          if [[ "$EVENT_NAME" == "workflow_dispatch" && "$INPUT_PUBLISH" != "true" ]]; then
+            should_publish="false"
+          fi
+
           echo "version=$ver" >> "$GITHUB_OUTPUT"
           echo "tag=v$ver" >> "$GITHUB_OUTPUT"
-          echo "Resolved BT-Native client version: $ver (tag: v$ver)"
+          echo "should_publish=$should_publish" >> "$GITHUB_OUTPUT"
+          echo "Resolved BT-Native client version: $ver (tag: v$ver, publish: $should_publish)"
+
+      - name: Ensure GitHub Release exists
+        if: steps.resolve_version.outputs.should_publish == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.resolve_version.outputs.tag }}
+          PRERELEASE: ${{ inputs.prerelease == true }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "GitHub Release $TAG already exists; platform builds will upload assets incrementally."
+          else
+            args=(release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "BT-Native $TAG" --generate-notes)
+            if [[ "$PRERELEASE" == "true" ]]; then
+              args+=(--prerelease)
+            fi
+            gh "${args[@]}"
+          fi
 
   build-windows:
     name: Build Windows x64 Client (Setup & Portable)
@@ -166,6 +194,21 @@ jobs:
           Write-Host "--- SHA256SUMS.txt ---"
           Get-Content "dist/SHA256SUMS.txt"
 
+      - name: Publish Windows x64 assets to GitHub Release
+        if: needs.prepare.outputs.should_publish == 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VER: ${{ needs.prepare.outputs.version }}
+        run: |
+          gh release upload $env:TAG `
+            "dist/BT-Native-Setup-v$($env:VER)-x64.exe" `
+            "dist/BT-Native-Portable-v$($env:VER)-x64.zip" `
+            --repo $env:GITHUB_REPOSITORY `
+            --clobber
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Upload Windows x64 build artifacts
         uses: actions/upload-artifact@v7
         with:
@@ -216,6 +259,21 @@ jobs:
             tar -czf "dist/BT-Native-macOS-v${VER}-${ARCH}.tar.gz" -C "dist/stage-macos-${ARCH}" BT-Native
             ls -lh "dist/BT-Native-macOS-v${VER}-${ARCH}.tar.gz"
           done
+
+      - name: Publish macOS assets to GitHub Release
+        if: needs.prepare.outputs.should_publish == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VER: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          gh release upload "$TAG" \
+            "dist/BT-Native-macOS-v${VER}-arm64.tar.gz" \
+            "dist/BT-Native-macOS-v${VER}-x64.tar.gz" \
+            --repo "$GITHUB_REPOSITORY" \
+            --clobber
 
       - name: Upload macOS build artifacts
         uses: actions/upload-artifact@v7
@@ -278,6 +336,20 @@ jobs:
           tar -czf "dist/BT-Native-Linux-v${VER}-x64.tar.gz" -C dist/stage-linux BT-Native
           ls -lh "dist/BT-Native-Linux-v${VER}-x64.tar.gz"
 
+      - name: Publish Linux x64 asset to GitHub Release
+        if: needs.prepare.outputs.should_publish == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VER: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          gh release upload "$TAG" \
+            "dist/BT-Native-Linux-v${VER}-x64.tar.gz" \
+            --repo "$GITHUB_REPOSITORY" \
+            --clobber
+
       - name: Upload Linux x64 build artifact
         uses: actions/upload-artifact@v7
         with:
@@ -286,10 +358,15 @@ jobs:
           retention-days: 30
           if-no-files-found: error
 
-  publish-release:
-    name: Collect Checksums & Publish GitHub Release
+  publish-checksums:
+    name: Publish Unified SHA256SUMS
     needs: [prepare, build-windows, build-macos, build-linux]
-    if: always() && needs.build-windows.result == 'success'
+    if: >-
+      always() && (
+        needs.build-windows.result == 'success' ||
+        needs.build-macos.result == 'success' ||
+        needs.build-linux.result == 'success'
+      )
     runs-on: ubuntu-latest
     steps:
       - name: Download all built client artifacts
@@ -315,13 +392,12 @@ jobs:
           path: release-assets/*
           retention-days: 30
 
-      - name: Create or update GitHub Release
-        if: github.event_name != 'workflow_dispatch' || inputs.publish_release == true
-        uses: softprops/action-gh-release@v3
-        with:
-          tag_name: ${{ needs.prepare.outputs.tag }}
-          target_commitish: ${{ github.sha }}
-          name: BT-Native ${{ needs.prepare.outputs.tag }}
-          prerelease: ${{ inputs.prerelease == true }}
-          generate_release_notes: true
-          files: release-assets/*
+      - name: Upload SHA256SUMS.txt to GitHub Release
+        if: needs.prepare.outputs.should_publish == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          gh release upload "$TAG" release-assets/SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --clobber
