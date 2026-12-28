@@ -76,6 +76,18 @@ impl ActivePanelGateway {
     }
 }
 
+/// Extracts the canonical `scheme://host[:port]` origin from a remote panel URL.
+pub fn extract_upstream_origin(raw_url: &str) -> Option<String> {
+    let parsed = Url::parse(raw_url.trim()).ok()?;
+    let host = parsed.host_str()?;
+    Some(format!(
+        "{}://{}{}",
+        parsed.scheme(),
+        host,
+        parsed.port().map(|p| format!(":{p}")).unwrap_or_default()
+    ))
+}
+
 /// Maps a remote panel URL onto a local loopback gateway address while preserving path & query.
 pub fn map_remote_url_to_local(local_addr: SocketAddr, remote_url: &str) -> String {
     let origin = format!("http://127.0.0.1:{}", local_addr.port());
@@ -126,14 +138,9 @@ impl PanelGatewayManager {
         proxy: Option<ProxyInfo>,
         entry_remote_url: &str,
     ) -> anyhow::Result<(SocketAddr, String)> {
-        let parsed = Url::parse(panel.url.trim())
-            .or_else(|_| Url::parse(entry_remote_url.trim()))?;
-        let upstream_origin = format!(
-            "{}://{}{}",
-            parsed.scheme(),
-            parsed.host_str().unwrap_or("127.0.0.1"),
-            parsed.port().map(|p| format!(":{p}")).unwrap_or_default()
-        );
+        let upstream_origin = extract_upstream_origin(&panel.url)
+            .or_else(|| extract_upstream_origin(entry_remote_url))
+            .ok_or_else(|| anyhow::anyhow!("invalid panel url: {}", panel.url))?;
 
         let basic_auth_header = if !panel.username.is_empty() && !panel.password.is_empty() {
             use base64::Engine as _;

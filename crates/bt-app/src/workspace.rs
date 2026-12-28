@@ -1708,38 +1708,27 @@ impl MainWorkspace {
         let services = self.services.clone();
         let tab_id = Uuid::new_v4();
         let title: SharedString = panel.title.clone().into();
+        #[cfg(feature = "webview")]
+        let win_handle = window.window_handle();
+        #[cfg(all(feature = "webview", target_os = "windows"))]
+        let raw_parent_handle: Option<wry::raw_window_handle::RawWindowHandle> =
+            wry::raw_window_handle::HasWindowHandle::window_handle(&*window)
+                .ok()
+                .map(|h| h.as_raw());
 
         if !use_external {
-            #[cfg(feature = "webview")]
-            let webview_entity = {
-                let webview_data_dir = services.webview_data_dir.clone();
-                let is_dark = self.settings.dark_mode;
-                cx.new(|cx| {
-                    let mut web_ctx = wry::WebContext::new(Some(webview_data_dir));
-                    #[allow(unused_mut)]
-                    let mut builder = wry::WebViewBuilder::new_with_web_context(&mut web_ctx)
-                        .with_html(panel_loading_html(&panel.title, is_dark));
-                    #[cfg(target_os = "windows")]
-                    {
-                        use wry::WebViewBuilderExtWindows as _;
-                        // Local panel gateway binds strictly to 127.0.0.1; bypass Windows WPAD/system
-                        // proxy auto-detection so WebView2 never stalls seconds resolving proxy rules
-                        // for loopback traffic.
-                        builder = builder.with_additional_browser_args(
-                            "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --no-proxy-server",
-                        );
-                    }
-                    WebView::build(builder, window, cx).expect("failed to build gpui-webview")
-                })
-            };
-
+            // Defer native WebView2 creation until outside this GPUI event handler's `App` borrow.
+            // On Windows, `wry::WebViewBuilder::build_as_child` runs `webview2_com::wait_with_pump`,
+            // a nested Win32 message loop that can dispatch GPUI timers (such as active SSH
+            // `TerminalView` blink/poll tasks). Calling it while `App` is mutably borrowed causes
+            // a re-entrant `RefCell` panic across the Win32 WndProc boundary (`0xc0000409`).
             self.tabs.push(WorkspaceTab::PanelWebView(PanelWebViewTab {
                 id: tab_id,
                 panel_id,
                 title: title.clone(),
                 local_url: String::new(),
                 #[cfg(feature = "webview")]
-                webview: Some(webview_entity),
+                webview: None,
                 find_open: false,
                 zoom: 1.0,
                 load_error: None,
@@ -1754,8 +1743,10 @@ impl MainWorkspace {
         }
 
         cx.spawn(async move |this, cx| {
+            #[cfg(feature = "webview")]
+            let webview_data_dir = services.webview_data_dir.clone();
             let tokio = services.tokio.clone();
-            let result: anyhow::Result<String> = tokio
+            let result: anyhow::Result<(String, Option<String>)> = tokio
                 .spawn(async move {
                     let proxy = services.db.get_proxy(panel.proxy_id).ok().flatten();
 
@@ -1770,6 +1761,9 @@ impl MainWorkspace {
                     } else {
                         panel.url.clone()
                     };
+
+                    let upstream_origin = bt_proxy::extract_upstream_origin(&panel.url)
+                        .or_else(|| bt_proxy::extract_upstream_origin(&fallback_url));
 
                     let gw_mgr = services.gateway.clone();
                     let panel_for_gw = panel.clone();
@@ -1804,41 +1798,145 @@ impl MainWorkspace {
                     let (local_addr, _) = gw_res?;
                     let login_url = token_res.unwrap_or(fallback_url);
                     let mapped_url = bt_proxy::map_remote_url_to_local(local_addr, &login_url);
-                    Ok(mapped_url)
+                    Ok((mapped_url, upstream_origin))
                 })
                 .await
                 .unwrap_or_else(|e| Err(anyhow::anyhow!(e)));
 
-            let _ = this.update(cx, |ws, cx| match result {
-                Ok(mapped_url) => {
+            match result {
+                Ok((mapped_url, upstream_origin)) => {
                     if use_external {
-                        let _ = open::that(&mapped_url);
-                        ws.set_status(format!("已在系统浏览器打开面板「{title}」"), cx);
-                    } else {
-                        if let Some(WorkspaceTab::PanelWebView(tab)) =
-                            ws.tabs.iter_mut().find(|t| t.id() == tab_id)
-                        {
-                            tab.local_url = mapped_url.clone();
-                            tab.load_error = None;
-                            #[cfg(feature = "webview")]
-                            if let Some(ref wv) = tab.webview {
-                                wv.update(cx, |view, _| {
-                                    view.load_url(&mapped_url);
-                                });
-                            }
+                        let _ = this.update(cx, |ws, cx| {
+                            let _ = open::that(&mapped_url);
+                            ws.set_status(format!("已在系统浏览器打开面板「{title}」"), cx);
+                        });
+                        return;
+                    }
+
+                    #[cfg(feature = "webview")]
+                    {
+                        // Skip creating the native WebView if the user already closed the tab.
+                        let tab_still_open = this
+                            .update(cx, |ws, _| ws.tabs.iter().any(|t| t.id() == tab_id))
+                            .unwrap_or(false);
+                        if !tab_still_open {
+                            return;
                         }
-                        ws.set_status(format!("面板「{title}」已加载"), cx);
+
+                        #[cfg(target_os = "windows")]
+                        let raw_wv_res: anyhow::Result<wry::WebView> = {
+                            // IMPORTANT: Executed here on the UI thread OUTSIDE any GPUI `App`
+                            // borrow so `webview2_com::wait_with_pump` can pump Win32 messages
+                            // safely without triggering re-entrant `App` `RefCell` borrow panics.
+                            match raw_parent_handle {
+                                Some(raw) => {
+                                    let parent_handle = RawParentWindowHandle(raw);
+                                    let mut web_ctx = wry::WebContext::new(Some(webview_data_dir));
+                                    let mut builder =
+                                        wry::WebViewBuilder::new_with_web_context(&mut web_ctx)
+                                            .with_url(&mapped_url);
+                                    if let Some(ref origin) = upstream_origin {
+                                        builder = builder.with_initialization_script_for_main_only(
+                                            panel_origin_rewrite_script(origin),
+                                            false,
+                                        );
+                                    }
+                                    {
+                                        use wry::WebViewBuilderExtWindows as _;
+                                        // Local panel gateway binds strictly to 127.0.0.1; bypass
+                                        // Windows WPAD/system proxy auto-detection so WebView2
+                                        // never stalls seconds resolving proxy rules for loopback.
+                                        builder = builder.with_additional_browser_args(
+                                            "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --no-proxy-server",
+                                        );
+                                    }
+                                    builder
+                                        .build_as_child(&parent_handle)
+                                        .map_err(anyhow::Error::from)
+                                }
+                                None => Err(anyhow::anyhow!("无法获取主窗口句柄")),
+                            }
+                        };
+
+                        let _ = win_handle.update(cx, |_, window, cx| {
+                            #[cfg(target_os = "windows")]
+                            let wv_entity_res: anyhow::Result<Entity<WebView>> = raw_wv_res
+                                .map(|raw_wv| {
+                                    let wv = WebView::new(raw_wv, window, cx);
+                                    cx.new(|_| wv)
+                                });
+
+                            #[cfg(not(target_os = "windows"))]
+                            let wv_entity_res: anyhow::Result<Entity<WebView>> = {
+                                let mut web_ctx = wry::WebContext::new(Some(webview_data_dir));
+                                let mut builder =
+                                    wry::WebViewBuilder::new_with_web_context(&mut web_ctx)
+                                        .with_url(&mapped_url);
+                                if let Some(ref origin) = upstream_origin {
+                                    builder = builder.with_initialization_script_for_main_only(
+                                        panel_origin_rewrite_script(origin),
+                                        false,
+                                    );
+                                }
+                                WebView::build(builder, window, cx)
+                                    .map(|wv| cx.new(|_| wv))
+                                    .map_err(anyhow::Error::from)
+                            };
+
+                            let _ = this.update(cx, |ws, cx| {
+                                if let Some(WorkspaceTab::PanelWebView(tab)) =
+                                    ws.tabs.iter_mut().find(|t| t.id() == tab_id)
+                                {
+                                    tab.local_url = mapped_url.clone();
+                                    match wv_entity_res {
+                                        Ok(wv_ent) => {
+                                            tab.webview = Some(wv_ent);
+                                            tab.load_error = None;
+                                            ws.hide_inactive_webviews(cx);
+                                            ws.set_status(format!("面板「{title}」已加载"), cx);
+                                        }
+                                        Err(err) => {
+                                            tab.load_error =
+                                                Some(format!("内嵌面板视图初始化失败: {err}"));
+                                            ws.set_status(
+                                                format!("打开面板失败: {err}"),
+                                                cx,
+                                            );
+                                        }
+                                    }
+                                } else if let Ok(wv_ent) = wv_entity_res {
+                                    // Tab was closed while WebView was initializing.
+                                    wv_ent.update(cx, |v, _| v.hide());
+                                }
+                            });
+                        });
+                    }
+
+                    #[cfg(not(feature = "webview"))]
+                    {
+                        let _ = upstream_origin;
+                        let _ = this.update(cx, |ws, cx| {
+                            if let Some(WorkspaceTab::PanelWebView(tab)) =
+                                ws.tabs.iter_mut().find(|t| t.id() == tab_id)
+                            {
+                                tab.local_url = mapped_url.clone();
+                                tab.load_error = None;
+                            }
+                            ws.set_status(format!("面板「{title}」已就绪"), cx);
+                        });
                     }
                 }
                 Err(err) => {
-                    if let Some(WorkspaceTab::PanelWebView(tab)) =
-                        ws.tabs.iter_mut().find(|t| t.id() == tab_id)
-                    {
-                        tab.load_error = Some(format!("面板加载失败: {err}"));
-                    }
-                    ws.set_status(format!("打开面板失败: {err}"), cx);
+                    let _ = this.update(cx, |ws, cx| {
+                        if let Some(WorkspaceTab::PanelWebView(tab)) =
+                            ws.tabs.iter_mut().find(|t| t.id() == tab_id)
+                        {
+                            tab.load_error = Some(format!("面板加载失败: {err}"));
+                        }
+                        ws.set_status(format!("打开面板失败: {err}"), cx);
+                    });
                 }
-            });
+            }
         })
         .detach();
     }
@@ -5336,7 +5434,25 @@ impl MainWorkspace {
                             if let Some(wv_ent) = wv {
                                 div().flex_1().w_full().child(wv_ent).into_any_element()
                             } else {
-                                div().flex_1().p_4().child("WebView 未初始化").into_any_element()
+                                v_flex()
+                                    .flex_1()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_semibold()
+                                            .text_color(theme.foreground)
+                                            .child(format!("正在连接面板「{}」", p.title)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child("正在通过本地反代网关建立安全连接，请稍候..."),
+                                    )
+                                    .into_any_element()
                             }
                         }
                         #[cfg(not(feature = "webview"))]
@@ -5611,48 +5727,204 @@ impl Render for MainWorkspace {
     }
 }
 
+#[cfg(all(feature = "webview", target_os = "windows"))]
+struct RawParentWindowHandle(wry::raw_window_handle::RawWindowHandle);
+
+#[cfg(all(feature = "webview", target_os = "windows"))]
+impl wry::raw_window_handle::HasWindowHandle for RawParentWindowHandle {
+    fn window_handle(
+        &self,
+    ) -> std::result::Result<
+        wry::raw_window_handle::WindowHandle<'_>,
+        wry::raw_window_handle::HandleError,
+    > {
+        // SAFETY: Used synchronously on the UI thread while the parent GPUI window is alive.
+        Ok(unsafe { wry::raw_window_handle::WindowHandle::borrow_raw(self.0) })
+    }
+}
+
+/// Builds an initialization script injected into embedded BT-Panel WebViews so that
+/// displayed and copied download/share links always use the panel's original upstream
+/// origin instead of the local loopback reverse-proxy address (`http://127.0.0.1:<port>`),
+/// while keeping actual page navigation, AJAX, and WebSocket traffic routed through the
+/// local proxy.
 #[cfg(feature = "webview")]
-fn panel_loading_html(title: &str, dark: bool) -> String {
-    let escaped_title = title
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;");
-    let (bg, fg, muted, ring, track) = if dark {
-        ("#141518", "#e5e7eb", "#9ca3af", "#3b82f6", "rgba(255,255,255,0.12)")
-    } else {
-        ("#f7f8fa", "#111827", "#6b7280", "#2563eb", "rgba(0,0,0,0.10)")
-    };
+fn panel_origin_rewrite_script(upstream_origin: &str) -> String {
+    let origin_json = serde_json::to_string(upstream_origin.trim_end_matches('/'))
+        .unwrap_or_else(|_| "\"\"".to_string());
     format!(
-        r#"<!doctype html>
-<html>
-<head>
-<meta charset="utf-8">
-<style>
-  html, body {{
-    margin: 0; padding: 0; width: 100%; height: 100%;
-    background: {bg}; color: {fg};
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
-    display: flex; align-items: center; justify-content: center;
+        r#"(function(){{
+  if (window.__btNativeOriginRewriteInstalled) return;
+  window.__btNativeOriginRewriteInstalled = true;
+  var UPSTREAM = {origin_json};
+  if (!UPSTREAM) return;
+  if (window.location.hostname !== '127.0.0.1' || !window.location.port) return;
+  var LOCAL_ORIGIN = window.location.origin;
+  var LOCAL_HOST = window.location.host;
+  var UPSTREAM_URL;
+  try {{ UPSTREAM_URL = new URL(UPSTREAM); }} catch (e) {{ return; }}
+  var UPSTREAM_HOST = UPSTREAM_URL.host;
+  var UPSTREAM_WS = (UPSTREAM_URL.protocol === 'https:' ? 'wss://' : 'ws://') + UPSTREAM_HOST;
+
+  function escRe(s) {{ return s.replace(/[.*+?^${{}}()|[\]\\]/g, '\\$&'); }}
+  var localOriginRe = new RegExp(escRe(LOCAL_ORIGIN), 'gi');
+  var localHttpsRe = new RegExp('https://' + escRe(LOCAL_HOST), 'gi');
+  var localWsRe = new RegExp('wss?://' + escRe(LOCAL_HOST), 'gi');
+  var localProtoRelRe = new RegExp('//' + escRe(LOCAL_HOST), 'gi');
+  var localBareHostRe = new RegExp('(^|[^\\w.-])' + escRe(LOCAL_HOST) + '(?=$|[/?#\\s"\'<>),;])', 'gi');
+  var localUpstreamPortRe = (UPSTREAM_URL.hostname !== '127.0.0.1' && UPSTREAM_URL.port)
+    ? new RegExp('https?://127\\.0\\.0\\.1:' + escRe(UPSTREAM_URL.port), 'gi')
+    : null;
+
+  function hasLocalRef(text) {{
+    if (typeof text !== 'string') return false;
+    if (text.indexOf(LOCAL_HOST) !== -1) return true;
+    return !!(localUpstreamPortRe && text.indexOf('127.0.0.1:' + UPSTREAM_URL.port) !== -1);
   }}
-  .box {{ text-align: center; }}
-  .spin {{
-    width: 28px; height: 28px; margin: 0 auto 14px;
-    border: 3px solid {track}; border-top-color: {ring};
-    border-radius: 50%; animation: r .8s linear infinite;
+
+  function rewrite(text) {{
+    if (!hasLocalRef(text)) return text;
+    var out = text
+      .replace(localOriginRe, UPSTREAM)
+      .replace(localHttpsRe, UPSTREAM)
+      .replace(localWsRe, UPSTREAM_WS)
+      .replace(localProtoRelRe, '//' + UPSTREAM_HOST)
+      .replace(localBareHostRe, '$1' + UPSTREAM_HOST);
+    if (localUpstreamPortRe) {{
+      out = out.replace(localUpstreamPortRe, UPSTREAM);
+    }}
+    return out;
   }}
-  .t {{ font-size: 14px; font-weight: 600; margin-bottom: 6px; }}
-  .s {{ font-size: 12px; color: {muted}; }}
-  @keyframes r {{ to {{ transform: rotate(360deg); }} }}
-</style>
-</head>
-<body>
-  <div class="box">
-    <div class="spin"></div>
-    <div class="t">正在连接面板「{escaped_title}」</div>
-    <div class="s">正在通过本地反代网关建立安全连接，请稍候...</div>
-  </div>
-</body>
-</html>"#
+
+  // 1. Rewrite Navigator Clipboard API writes
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {{
+    var origWriteText = navigator.clipboard.writeText.bind(navigator.clipboard);
+    try {{
+      navigator.clipboard.writeText = function(text) {{
+        return origWriteText(rewrite(String(text)));
+      }};
+    }} catch (_) {{}}
+  }}
+
+  // 2. Rewrite DataTransfer.setData (used by custom copy handlers & clipboard.js)
+  if (typeof DataTransfer !== 'undefined' && DataTransfer.prototype && DataTransfer.prototype.setData) {{
+    var origSetData = DataTransfer.prototype.setData;
+    DataTransfer.prototype.setData = function(type, data) {{
+      if (hasLocalRef(data)) {{
+        data = rewrite(data);
+      }}
+      return origSetData.call(this, type, data);
+    }};
+  }}
+
+  // 3. Rewrite default browser copy / document.execCommand('copy') selections
+  document.addEventListener('copy', function(e) {{
+    if (e.defaultPrevented || !e.clipboardData) return;
+    var selected = '';
+    var ae = document.activeElement;
+    if (ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA') && typeof ae.selectionStart === 'number') {{
+      selected = String(ae.value || '').slice(ae.selectionStart, ae.selectionEnd);
+    }} else if (window.getSelection) {{
+      selected = String(window.getSelection() || '');
+    }}
+    if (selected && hasLocalRef(selected)) {{
+      e.clipboardData.setData('text/plain', rewrite(selected));
+      e.preventDefault();
+    }}
+  }}, false);
+
+  // 4. Rewrite programmatic <input>/<textarea> value assignments (share & download link boxes)
+  function patchValueSetter(proto) {{
+    var desc = proto && Object.getOwnPropertyDescriptor(proto, 'value');
+    if (!desc || !desc.set || !desc.get) return;
+    Object.defineProperty(proto, 'value', {{
+      configurable: true,
+      enumerable: desc.enumerable,
+      get: desc.get,
+      set: function(v) {{
+        if (hasLocalRef(v) && this.type !== 'password' && this.type !== 'file') {{
+          v = rewrite(v);
+        }}
+        return desc.set.call(this, v);
+      }}
+    }});
+  }}
+  try {{ patchValueSetter(HTMLInputElement.prototype); }} catch (_) {{}}
+  try {{ patchValueSetter(HTMLTextAreaElement.prototype); }} catch (_) {{}}
+
+  var origSetAttr = Element.prototype.setAttribute;
+  Element.prototype.setAttribute = function(name, value) {{
+    if (typeof name === 'string' && hasLocalRef(value)) {{
+      var lower = name.toLowerCase();
+      if (lower === 'data-clipboard-text' || (lower === 'value' && (this.tagName === 'INPUT' || this.tagName === 'TEXTAREA') && this.type !== 'password' && this.type !== 'file')) {{
+        value = rewrite(value);
+      }}
+    }}
+    return origSetAttr.call(this, name, value);
+  }};
+
+  // 5. Rewrite displayed text nodes & clipboard attributes dynamically rendered by Vue/jQuery/Layui
+  var SKIP_TAGS = {{ SCRIPT: 1, STYLE: 1, NOSCRIPT: 1, TEXTAREA: 1 }};
+  function scrubNode(node) {{
+    if (!node) return;
+    if (node.nodeType === 3) {{
+      var parent = node.parentNode;
+      if (parent && SKIP_TAGS[parent.nodeName]) return;
+      var val = node.nodeValue;
+      if (val && hasLocalRef(val)) {{
+        var next = rewrite(val);
+        if (next !== val) node.nodeValue = next;
+      }}
+      return;
+    }}
+    if (node.nodeType !== 1) return;
+    if (node.tagName === 'INPUT' || node.tagName === 'TEXTAREA') {{
+      if (node.type !== 'password' && node.type !== 'file' && hasLocalRef(node.value)) {{
+        var nv = rewrite(node.value);
+        if (nv !== node.value) node.value = nv;
+      }}
+    }}
+    if (node.hasAttribute && node.hasAttribute('data-clipboard-text')) {{
+      var cb = node.getAttribute('data-clipboard-text');
+      if (cb && hasLocalRef(cb)) {{
+        node.setAttribute('data-clipboard-text', rewrite(cb));
+      }}
+    }}
+    var children = node.childNodes;
+    if (children) {{
+      for (var i = 0; i < children.length; i++) scrubNode(children[i]);
+    }}
+  }}
+
+  function startObserver() {{
+    if (!document.documentElement) return;
+    scrubNode(document.body || document.documentElement);
+    var obs = new MutationObserver(function(mutations) {{
+      for (var i = 0; i < mutations.length; i++) {{
+        var m = mutations[i];
+        if (m.type === 'characterData') {{
+          scrubNode(m.target);
+        }} else if (m.type === 'attributes') {{
+          scrubNode(m.target);
+        }} else if (m.addedNodes) {{
+          for (var j = 0; j < m.addedNodes.length; j++) scrubNode(m.addedNodes[j]);
+        }}
+      }}
+    }});
+    obs.observe(document.documentElement, {{
+      childList: true,
+      subtree: true,
+      characterData: true,
+      attributes: true,
+      attributeFilter: ['value', 'data-clipboard-text']
+    }});
+  }}
+
+  if (document.readyState === 'loading') {{
+    document.addEventListener('DOMContentLoaded', startObserver, {{ once: true }});
+  }} else {{
+    startObserver();
+  }}
+}})();"#
     )
 }

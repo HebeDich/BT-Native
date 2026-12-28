@@ -365,11 +365,18 @@ impl TerminalView {
         .detach();
 
         // 530ms cursor blink & bell decay timer
+        let vis_blink = visibility_atomic.clone();
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(530))
                     .await;
+                if vis_blink.load(std::sync::atomic::Ordering::Relaxed) == 2 {
+                    if this.upgrade().is_none() {
+                        break;
+                    }
+                    continue;
+                }
                 let res = this.update(cx, |view, cx| {
                     let mut changed = false;
                     if let Some(until) = view.visual_bell_until {
