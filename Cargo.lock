@@ -993,7 +993,7 @@ dependencies = [
 
 [[package]]
 name = "bt-app"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "bt-core",
@@ -1020,7 +1020,7 @@ dependencies = [
 
 [[package]]
 name = "bt-core"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "aes 0.8.4",
  "async-trait",
@@ -1059,7 +1059,7 @@ dependencies = [
 
 [[package]]
 name = "bt-proxy"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "axum",
@@ -1080,7 +1080,7 @@ dependencies = [
 
 [[package]]
 name = "bt-terminal"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "alacritty_terminal",
  "anyhow",

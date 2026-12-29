@@ -483,6 +483,13 @@ pub struct PanelWebViewTab {
     pub local_url: String,
     #[cfg(feature = "webview")]
     pub webview: Option<Entity<WebView>>,
+    /// Keeps the per-panel `WebContext` alive for the entire lifetime of the WebView.
+    ///
+    /// `wry` requires the `WebContext` to outlive WebViews created with it (on Linux/WebKitGTK,
+    /// dropping it tears down the isolated cookie & storage context while the view is still open).
+    #[cfg(feature = "webview")]
+    #[allow(dead_code)]
+    pub webview_context: Option<wry::WebContext>,
     pub find_open: bool,
     #[allow(dead_code)]
     pub zoom: f64,
@@ -553,6 +560,34 @@ pub struct AppServices {
     pub downloads_dir: PathBuf,
     #[cfg_attr(not(feature = "webview"), allow(dead_code))]
     pub webview_data_dir: PathBuf,
+}
+
+/// Returns the per-panel isolated browser profile directory for an embedded panel tab.
+///
+/// Previously every embedded WebView shared `webview_data_dir` directly, so cookies (which
+/// ignore port numbers and are shared across all `127.0.0.1` origins) and Web Storage leaked
+/// across panels. A distinct directory per `panel_id` gives each panel its own cookie jar,
+/// localStorage / IndexedDB and cache while keeping each panel's own history across restarts.
+#[cfg(any(feature = "webview", test))]
+pub fn panel_webview_profile_dir(base_dir: &std::path::Path, panel_id: i64) -> PathBuf {
+    base_dir.join(format!("panel_{panel_id}"))
+}
+
+/// Deterministic 16-byte `WKWebsiteDataStore` identifier per `panel_id`.
+///
+/// On macOS, `wry` ignores `WebContext::data_directory` and uses the shared default data store
+/// unless `with_data_store_identifier` is supplied. Giving each panel a stable identifier keeps
+/// macOS WKWebView cookie / localStorage / IndexedDB storage isolated per panel too.
+#[cfg(any(target_os = "macos", test))]
+pub fn panel_data_store_identifier(panel_id: i64) -> [u8; 16] {
+    let mut bytes = [0u8; 16];
+    bytes[0..4].copy_from_slice(b"BTPN");
+    bytes[4..12].copy_from_slice(&panel_id.to_be_bytes());
+    bytes[12..16].copy_from_slice(&panel_id.to_le_bytes()[..4]);
+    // RFC 4122 version-4 / variant bits (not a random UUID, just stable per panel_id).
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    bytes
 }
 
 impl AppServices {
@@ -798,6 +833,26 @@ mod tests {
         assert_eq!(d, Date::Single(Some(jiff::civil::date(2027, 6, 30))));
         assert_eq!(date_picker_to_expire_ts(d), ts);
         assert_eq!(server_expire_presets().len(), 5);
+    }
+
+    #[test]
+    fn per_panel_webview_profile_dirs_are_isolated_and_stable() {
+        let base = std::path::Path::new("/tmp/bt-native/webview2");
+        let a1 = panel_webview_profile_dir(base, 1);
+        let a2 = panel_webview_profile_dir(base, 2);
+        assert_ne!(a1, a2);
+        assert_eq!(a1, panel_webview_profile_dir(base, 1));
+        assert_eq!(a1.parent(), Some(base));
+    }
+
+    #[test]
+    fn panel_data_store_identifiers_are_distinct_and_stable() {
+        let a = panel_data_store_identifier(1);
+        let b = panel_data_store_identifier(2);
+        assert_ne!(a, b);
+        assert_eq!(a, panel_data_store_identifier(1));
+        assert_eq!(a[6] & 0xf0, 0x40);
+        assert_eq!(a[8] & 0xc0, 0x80);
     }
 
     #[test]

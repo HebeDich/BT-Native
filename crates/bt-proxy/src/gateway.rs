@@ -1,7 +1,9 @@
-//! Per-panel isolated HTTP/HTTPS + WebSocket reverse proxy listener (`127.0.0.1:<ephemeral_port>`).
+//! Per-panel isolated HTTP/HTTPS + WebSocket reverse proxy listener (`127.0.0.1:<port>`).
 //!
-//! Giving every open BT-Panel its own loopback port yields:
-//! 1. Native browser same-origin isolation for Cookies / localStorage / SessionStorage.
+//! Giving every BT-Panel its own sticky loopback port yields:
+//! 1. Stable per-panel origin `http://127.0.0.1:<port>` (origin-scoped Web Storage stays per panel).
+//!    Note: HTTP cookies ignore port numbers and are scoped to `127.0.0.1`, so callers must ALSO
+//!    isolate each panel's WebView browser profile / data store to keep cookies per panel.
 //! 2. Zero HTML/JS/CSS path rewriting (absolute `/static/...` & AJAX routes work verbatim).
 //! 3. Full bypass of remote self-signed TLS certificates, per-panel SOCKS5/HTTP proxy routing,
 //!    automatic HTTP Basic Auth injection, and tracked downloads into SQLite `panel_download`.
@@ -86,6 +88,39 @@ pub fn extract_upstream_origin(raw_url: &str) -> Option<String> {
         host,
         parsed.port().map(|p| format!(":{p}")).unwrap_or_default()
     ))
+}
+
+/// Preferred loopback port base (`20000..48000`, below Windows' default ephemeral range `49152..`).
+const PREFERRED_PORT_BASE: u16 = 20_000;
+const PREFERRED_PORT_SPAN: u16 = 28_000;
+
+/// Deterministically maps `panel_id` to a preferred loopback port so a given panel keeps the
+/// same origin (`http://127.0.0.1:<port>`) across tab close/reopen and app restarts instead of
+/// inheriting whichever origin the OS ephemeral port allocator hands out next.
+pub fn preferred_panel_port(panel_id: i64) -> u16 {
+    let mut z = panel_id as u64;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    PREFERRED_PORT_BASE + ((z % u64::from(PREFERRED_PORT_SPAN)) as u16)
+}
+
+/// Binds a loopback TCP listener preferring `panel`'s deterministic port, probing a small
+/// deterministic window on collision (e.g. external app occupying the port) and finally
+/// falling back to an OS-assigned ephemeral port so opening a panel never fails on busy ports.
+async fn bind_panel_listener(panel_id: i64) -> std::io::Result<TcpListener> {
+    let preferred = preferred_panel_port(panel_id);
+    if let Ok(listener) = TcpListener::bind(("127.0.0.1", preferred)).await {
+        return Ok(listener);
+    }
+    for offset in 1..64u16 {
+        let candidate =
+            PREFERRED_PORT_BASE + (preferred - PREFERRED_PORT_BASE + offset) % PREFERRED_PORT_SPAN;
+        if let Ok(listener) = TcpListener::bind(("127.0.0.1", candidate)).await {
+            return Ok(listener);
+        }
+    }
+    TcpListener::bind("127.0.0.1:0").await
 }
 
 /// Maps a remote panel URL onto a local loopback gateway address while preserving path & query.
@@ -186,7 +221,7 @@ impl PanelGatewayManager {
         }
         let client = client_builder.build()?;
 
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let listener = bind_panel_listener(panel.panel_id).await?;
         let local_addr = listener.local_addr()?;
         let local_origin = format!("http://127.0.0.1:{}", local_addr.port());
 
@@ -659,6 +694,31 @@ mod tests {
     use axum::extract::ws::Message;
     use axum::routing::{get, post};
     use futures_util::SinkExt;
+
+    #[test]
+    fn preferred_panel_ports_are_deterministic_and_in_range() {
+        for id in [0i64, 1, 2, 42, 99, 1000, i64::MAX] {
+            let p1 = preferred_panel_port(id);
+            let p2 = preferred_panel_port(id);
+            assert_eq!(p1, p2, "preferred port must be deterministic");
+            assert!(p1 >= PREFERRED_PORT_BASE && p1 < PREFERRED_PORT_BASE + PREFERRED_PORT_SPAN);
+        }
+        let mut ports: std::collections::HashSet<u16> =
+            (1..=64).map(preferred_panel_port).collect();
+        assert!(ports.len() > 32, "panel ids should spread across loopback ports: {ports:?}");
+        ports.clear();
+    }
+
+    #[tokio::test]
+    async fn bind_panel_listener_reuses_preferred_port_after_release() {
+        let panel_id = 987_654_321;
+        let l1 = bind_panel_listener(panel_id).await.unwrap();
+        assert_eq!(l1.local_addr().unwrap().port(), preferred_panel_port(panel_id));
+        drop(l1);
+        let l2 = bind_panel_listener(panel_id).await.unwrap();
+        assert_eq!(l2.local_addr().unwrap().port(), preferred_panel_port(panel_id));
+        drop(l2);
+    }
 
     #[test]
     fn rewrites_cookie_and_redirect_headers() {

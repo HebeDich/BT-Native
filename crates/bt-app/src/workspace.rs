@@ -60,6 +60,10 @@ use crate::state::{
     SettingsSubTab, TabScopeFilter, TerminalContextMenuState, TerminalTab, WorkspaceTab,
     date_picker_to_expire_ts, detect_language_from_path, expire_ts_to_date,
 };
+#[cfg(feature = "webview")]
+use crate::state::panel_webview_profile_dir;
+#[cfg(all(feature = "webview", target_os = "macos"))]
+use crate::state::panel_data_store_identifier;
 
 pub struct MainWorkspace {
     pub focus_handle: FocusHandle,
@@ -1729,6 +1733,8 @@ impl MainWorkspace {
                 local_url: String::new(),
                 #[cfg(feature = "webview")]
                 webview: None,
+                #[cfg(feature = "webview")]
+                webview_context: None,
                 find_open: false,
                 zoom: 1.0,
                 load_error: None,
@@ -1743,8 +1749,16 @@ impl MainWorkspace {
         }
 
         cx.spawn(async move |this, cx| {
+            // Each panel gets its own dedicated browser profile directory so cookies (which
+            // ignore loopback port numbers) and localStorage/history never leak across panels.
             #[cfg(feature = "webview")]
-            let webview_data_dir = services.webview_data_dir.clone();
+            let webview_data_dir = {
+                let dir = panel_webview_profile_dir(&services.webview_data_dir, panel_id);
+                if let Err(err) = std::fs::create_dir_all(&dir) {
+                    tracing::warn!("failed to create per-panel webview dir {dir:?}: {err}");
+                }
+                dir
+            };
             let tokio = services.tokio.clone();
             let result: anyhow::Result<(String, Option<String>)> = tokio
                 .spawn(async move {
@@ -1824,14 +1838,14 @@ impl MainWorkspace {
                         }
 
                         #[cfg(target_os = "windows")]
-                        let raw_wv_res: anyhow::Result<wry::WebView> = {
+                        let (web_ctx, raw_wv_res): (wry::WebContext, anyhow::Result<wry::WebView>) = {
                             // IMPORTANT: Executed here on the UI thread OUTSIDE any GPUI `App`
                             // borrow so `webview2_com::wait_with_pump` can pump Win32 messages
                             // safely without triggering re-entrant `App` `RefCell` borrow panics.
+                            let mut web_ctx = wry::WebContext::new(Some(webview_data_dir.clone()));
                             match raw_parent_handle {
                                 Some(raw) => {
                                     let parent_handle = RawParentWindowHandle(raw);
-                                    let mut web_ctx = wry::WebContext::new(Some(webview_data_dir));
                                     let mut builder =
                                         wry::WebViewBuilder::new_with_web_context(&mut web_ctx)
                                             .with_url(&mapped_url);
@@ -1850,25 +1864,40 @@ impl MainWorkspace {
                                             "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --no-proxy-server",
                                         );
                                     }
-                                    builder
+                                    let res = builder
                                         .build_as_child(&parent_handle)
-                                        .map_err(anyhow::Error::from)
+                                        .map_err(anyhow::Error::from);
+                                    (web_ctx, res)
                                 }
-                                None => Err(anyhow::anyhow!("无法获取主窗口句柄")),
+                                None => (
+                                    web_ctx,
+                                    Err(anyhow::anyhow!("无法获取主窗口句柄")),
+                                ),
                             }
                         };
 
                         let _ = win_handle.update(cx, |_, window, cx| {
                             #[cfg(target_os = "windows")]
-                            let wv_entity_res: anyhow::Result<Entity<WebView>> = raw_wv_res
-                                .map(|raw_wv| {
+                            let (webview_context, wv_entity_res): (
+                                wry::WebContext,
+                                anyhow::Result<Entity<WebView>>,
+                            ) = {
+                                let res = raw_wv_res.map(|raw_wv| {
                                     let wv = WebView::new(raw_wv, window, cx);
                                     cx.new(|_| wv)
                                 });
+                                (web_ctx, res)
+                            };
 
                             #[cfg(not(target_os = "windows"))]
-                            let wv_entity_res: anyhow::Result<Entity<WebView>> = {
-                                let mut web_ctx = wry::WebContext::new(Some(webview_data_dir));
+                            let (webview_context, wv_entity_res): (
+                                wry::WebContext,
+                                anyhow::Result<Entity<WebView>>,
+                            ) = {
+                                // `web_ctx` must outlive the WebView it created; we keep it in
+                                // `webview_context` and store both on `PanelWebViewTab`.
+                                let mut web_ctx =
+                                    wry::WebContext::new(Some(webview_data_dir.clone()));
                                 let mut builder =
                                     wry::WebViewBuilder::new_with_web_context(&mut web_ctx)
                                         .with_url(&mapped_url);
@@ -1878,9 +1907,16 @@ impl MainWorkspace {
                                         false,
                                     );
                                 }
-                                WebView::build(builder, window, cx)
+                                #[cfg(target_os = "macos")]
+                                {
+                                    use wry::WebViewBuilderExtDarwin as _;
+                                    builder = builder
+                                        .with_data_store_identifier(panel_data_store_identifier(panel_id));
+                                }
+                                let res = WebView::build(builder, window, cx)
                                     .map(|wv| cx.new(|_| wv))
-                                    .map_err(anyhow::Error::from)
+                                    .map_err(anyhow::Error::from);
+                                (web_ctx, res)
                             };
 
                             let _ = this.update(cx, |ws, cx| {
@@ -1890,12 +1926,14 @@ impl MainWorkspace {
                                     tab.local_url = mapped_url.clone();
                                     match wv_entity_res {
                                         Ok(wv_ent) => {
+                                            tab.webview_context = Some(webview_context);
                                             tab.webview = Some(wv_ent);
                                             tab.load_error = None;
                                             ws.hide_inactive_webviews(cx);
                                             ws.set_status(format!("面板「{title}」已加载"), cx);
                                         }
                                         Err(err) => {
+                                            drop(webview_context);
                                             tab.load_error =
                                                 Some(format!("内嵌面板视图初始化失败: {err}"));
                                             ws.set_status(
@@ -1904,9 +1942,13 @@ impl MainWorkspace {
                                             );
                                         }
                                     }
-                                } else if let Ok(wv_ent) = wv_entity_res {
+                                } else {
                                     // Tab was closed while WebView was initializing.
-                                    wv_ent.update(cx, |v, _| v.hide());
+                                    // `wv_ent` is dropped at the end of this block, before `webview_context`.
+                                    if let Ok(wv_ent) = wv_entity_res {
+                                        wv_ent.update(cx, |v, _| v.hide());
+                                    }
+                                    drop(webview_context);
                                 }
                             });
                         });
