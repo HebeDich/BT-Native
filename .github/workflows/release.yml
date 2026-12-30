@@ -111,7 +111,10 @@ jobs:
             if [[ "$PRERELEASE" == "true" ]]; then
               args+=(--prerelease)
             fi
-            gh "${args[@]}"
+            if ! gh "${args[@]}"; then
+              # Handle concurrent main + tag pushes creating the same Release simultaneously
+              gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null
+            fi
           fi
 
   build-windows:
@@ -222,7 +225,10 @@ jobs:
   build-macos:
     name: Build macOS Client (arm64 & x64)
     needs: [prepare]
-    runs-on: macos-15
+    # Use macos-latest (currently macOS 26 arm64) instead of pinned macos-15:
+    # GitHub's macos-15 arm64 pool has been hitting capacity exhaustion and
+    # failing to acquire a hosted runner after 15 minutes.
+    runs-on: macos-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -238,6 +244,8 @@ jobs:
           key: macos-universal-release
 
       - name: Build macOS arm64 & x64 release binaries
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "12.0"
         run: |
           cargo build --release -p bt-app --target aarch64-apple-darwin
           cargo build --release -p bt-app --target x86_64-apple-darwin
